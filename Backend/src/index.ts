@@ -13,6 +13,7 @@ import {
   getMultiplierTable,
   getRoundHitChance,
   getGameLogicSettings,
+  getBetSizeChanceTables,
 } from './game'
 import { buildSpeedWalletPrompt, createSpeedDepositPayment, createSpeedInstantSend, formatLightningAddress, isLightningAddress, verifyInvoicePaidWithSpeed } from './speed'
 import {
@@ -29,6 +30,7 @@ import {
   placeBet,
   rollbackFailedWithdrawal,
   saveRound,
+  settleRoundPayout,
   setPendingWithdrawal,
   setWalletHold,
   syncWalletContext,
@@ -295,6 +297,8 @@ app.get('/api/game/config', (_request, response) => {
     multiplierTable: getMultiplierTable(),
     logicMode: logic.mode,
     rtpTarget: logic.rtpTarget,
+    productionOddsActive: process.env.NODE_ENV === 'production',
+    betSizeChanceTables: process.env.NODE_ENV === 'production' ? getBetSizeChanceTables() : undefined,
   })
 })
 
@@ -678,7 +682,8 @@ app.post('/api/game/reveal', (request, response) => {
   }
 
   const hitChance = getRoundHitChance(round.moleCount, round.currentRound, round.betAmount)
-  const firstBetHitGuaranteed = round.firstBet === true
+  const firstBetHitGuaranteed = process.env.NODE_ENV !== 'production'
+    && round.firstBet === true
     && round.currentRound === 1
     && (round.moleCount === 6
       || round.moleCount === 5
@@ -734,38 +739,16 @@ app.post('/api/game/reveal', (request, response) => {
   round.payout = Math.floor(round.betAmount * round.multiplier)
 
   if (round.hitCount >= getMaxRounds()) {
-    round.stage = 'won-all'
-    saveRound(round)
-
-    const wallet = getOrCreateWallet(round.accountId)
-    const balanceBeforeMaxWin = wallet.balance
-    updateWalletBalance(round.accountId, wallet.balance + round.payout)
-    const balanceAfterMaxWin = getOrCreateWallet(round.accountId).balance
-    appendHistory(round, 'max-win', round.multiplier, round.payout, balanceBeforeMaxWin, balanceAfterMaxWin)
-    appendTransaction({
-      playerId: round.playerId,
-      accountId: round.accountId,
-      roundId: round.id,
-      externalId: null,
-      kind: 'max_win',
-      direction: 'credit',
-      status: 'completed',
-      amount: round.payout,
-      currency: 'SATS',
-      provider: 'internal',
-      note: 'Round completed with max win',
-      metadata: {
-        hitCount: round.hitCount,
-      },
-      balanceBefore: balanceBeforeMaxWin,
-      balanceAfter: balanceAfterMaxWin,
-      lightningAddress: getOrCreateWallet(round.accountId).lightningAddress ?? null,
-    })
+    const settlement = settleRoundPayout(round, 'max-win')
+    if (!settlement.settled) {
+      response.status(409).json(badRequest('This round has already been settled.'))
+      return
+    }
 
     response.json({
       hit: true,
-      walletBalance: getOrCreateWallet(round.accountId).balance,
-      round: getPublicRoundState(round),
+      walletBalance: settlement.wallet.balance,
+      round: getPublicRoundState(settlement.round),
     })
     return
   }
@@ -815,37 +798,15 @@ app.post('/api/game/cashout', (request, response) => {
     return
   }
 
-  round.stage = 'cashed-out'
-  saveRound(round)
-
-  const wallet = getOrCreateWallet(round.accountId)
-  const balanceBeforeCashout = wallet.balance
-  updateWalletBalance(round.accountId, wallet.balance + round.payout)
-  const balanceAfterCashout = getOrCreateWallet(round.accountId).balance
-  appendHistory(round, 'cashout', round.multiplier, round.payout, balanceBeforeCashout, balanceAfterCashout)
-  appendTransaction({
-    playerId: round.playerId,
-    accountId: round.accountId,
-    roundId: round.id,
-    externalId: null,
-    kind: 'cashout',
-    direction: 'credit',
-    status: 'completed',
-    amount: round.payout,
-    currency: 'SATS',
-    provider: 'internal',
-    note: 'Round cashed out to game balance',
-    metadata: {
-      hitCount: round.hitCount,
-    },
-    balanceBefore: balanceBeforeCashout,
-    balanceAfter: balanceAfterCashout,
-    lightningAddress: getOrCreateWallet(round.accountId).lightningAddress ?? null,
-  })
+  const settlement = settleRoundPayout(round, 'cashout')
+  if (!settlement.settled) {
+    response.status(409).json(badRequest('This round has already been settled.'))
+    return
+  }
 
   response.json({
-    walletBalance: getOrCreateWallet(round.accountId).balance,
-    round: getPublicRoundState(round),
+    walletBalance: settlement.wallet.balance,
+    round: getPublicRoundState(settlement.round),
   })
 })
 

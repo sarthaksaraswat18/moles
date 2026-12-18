@@ -222,6 +222,8 @@ app.get('/api/game/config', (_request, response) => {
         multiplierTable: (0, game_1.getMultiplierTable)(),
         logicMode: logic.mode,
         rtpTarget: logic.rtpTarget,
+        productionOddsActive: process.env.NODE_ENV === 'production',
+        betSizeChanceTables: process.env.NODE_ENV === 'production' ? (0, game_1.getBetSizeChanceTables)() : undefined,
     });
 });
 app.get('/api/wallet/context', (request, response) => {
@@ -537,7 +539,8 @@ app.post('/api/game/reveal', (request, response) => {
         return;
     }
     const hitChance = (0, game_1.getRoundHitChance)(round.moleCount, round.currentRound, round.betAmount);
-    const firstBetHitGuaranteed = round.firstBet === true
+    const firstBetHitGuaranteed = process.env.NODE_ENV !== 'production'
+        && round.firstBet === true
         && round.currentRound === 1
         && (round.moleCount === 6
             || round.moleCount === 5
@@ -588,36 +591,15 @@ app.post('/api/game/reveal', (request, response) => {
     round.multiplier = (0, game_1.getMultiplier)(round.moleCount, round.hitCount);
     round.payout = Math.floor(round.betAmount * round.multiplier);
     if (round.hitCount >= (0, game_1.getMaxRounds)()) {
-        round.stage = 'won-all';
-        (0, store_1.saveRound)(round);
-        const wallet = (0, store_1.getOrCreateWallet)(round.accountId);
-        const balanceBeforeMaxWin = wallet.balance;
-        (0, store_1.updateWalletBalance)(round.accountId, wallet.balance + round.payout);
-        const balanceAfterMaxWin = (0, store_1.getOrCreateWallet)(round.accountId).balance;
-        (0, store_1.appendHistory)(round, 'max-win', round.multiplier, round.payout, balanceBeforeMaxWin, balanceAfterMaxWin);
-        (0, store_1.appendTransaction)({
-            playerId: round.playerId,
-            accountId: round.accountId,
-            roundId: round.id,
-            externalId: null,
-            kind: 'max_win',
-            direction: 'credit',
-            status: 'completed',
-            amount: round.payout,
-            currency: 'SATS',
-            provider: 'internal',
-            note: 'Round completed with max win',
-            metadata: {
-                hitCount: round.hitCount,
-            },
-            balanceBefore: balanceBeforeMaxWin,
-            balanceAfter: balanceAfterMaxWin,
-            lightningAddress: (0, store_1.getOrCreateWallet)(round.accountId).lightningAddress ?? null,
-        });
+        const settlement = (0, store_1.settleRoundPayout)(round, 'max-win');
+        if (!settlement.settled) {
+            response.status(409).json(badRequest('This round has already been settled.'));
+            return;
+        }
         response.json({
             hit: true,
-            walletBalance: (0, store_1.getOrCreateWallet)(round.accountId).balance,
-            round: getPublicRoundState(round),
+            walletBalance: settlement.wallet.balance,
+            round: getPublicRoundState(settlement.round),
         });
         return;
     }
@@ -654,35 +636,14 @@ app.post('/api/game/cashout', (request, response) => {
         response.status(400).json(badRequest('This round cannot be cashed out right now.'));
         return;
     }
-    round.stage = 'cashed-out';
-    (0, store_1.saveRound)(round);
-    const wallet = (0, store_1.getOrCreateWallet)(round.accountId);
-    const balanceBeforeCashout = wallet.balance;
-    (0, store_1.updateWalletBalance)(round.accountId, wallet.balance + round.payout);
-    const balanceAfterCashout = (0, store_1.getOrCreateWallet)(round.accountId).balance;
-    (0, store_1.appendHistory)(round, 'cashout', round.multiplier, round.payout, balanceBeforeCashout, balanceAfterCashout);
-    (0, store_1.appendTransaction)({
-        playerId: round.playerId,
-        accountId: round.accountId,
-        roundId: round.id,
-        externalId: null,
-        kind: 'cashout',
-        direction: 'credit',
-        status: 'completed',
-        amount: round.payout,
-        currency: 'SATS',
-        provider: 'internal',
-        note: 'Round cashed out to game balance',
-        metadata: {
-            hitCount: round.hitCount,
-        },
-        balanceBefore: balanceBeforeCashout,
-        balanceAfter: balanceAfterCashout,
-        lightningAddress: (0, store_1.getOrCreateWallet)(round.accountId).lightningAddress ?? null,
-    });
+    const settlement = (0, store_1.settleRoundPayout)(round, 'cashout');
+    if (!settlement.settled) {
+        response.status(409).json(badRequest('This round has already been settled.'));
+        return;
+    }
     response.json({
-        walletBalance: (0, store_1.getOrCreateWallet)(round.accountId).balance,
-        round: getPublicRoundState(round),
+        walletBalance: settlement.wallet.balance,
+        round: getPublicRoundState(settlement.round),
     });
 });
 app.get('/api/game/history', (request, response) => {

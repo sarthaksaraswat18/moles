@@ -29,15 +29,16 @@ export type PlaceBetResult =
 
 const databasePath = process.env.LEDGER_DB_PATH?.trim()
   ? resolve(process.env.LEDGER_DB_PATH)
-  : resolve(process.cwd(), 'data', 'ledger.db')
+  : resolve(__dirname, '..', 'data', 'ledger.db')
 const legacyLedgerPath = process.env.LEDGER_FILE_PATH?.trim()
   ? resolve(process.env.LEDGER_FILE_PATH)
-  : resolve(process.cwd(), 'data', 'ledger.json')
+  : resolve(__dirname, '..', 'data', 'ledger.json')
 
 mkdirSync(dirname(databasePath), { recursive: true })
 const database = new DatabaseSync(databasePath)
 database.exec(`
   PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = FULL;
   PRAGMA foreign_keys = ON;
   PRAGMA busy_timeout = 5000;
 
@@ -348,6 +349,57 @@ export function rollbackFailedWithdrawal(accountId: string, amountSats: number, 
 
     database.exec('COMMIT')
     return ensureWallet(accountId)
+  } catch (error) {
+    database.exec('ROLLBACK')
+    throw error
+  }
+}
+
+export function settleRoundPayout(round: GameRound, result: 'cashout' | 'max-win'): {
+  settled: boolean
+  round: GameRound
+  wallet: PlayerWallet
+} {
+  database.exec('BEGIN IMMEDIATE')
+  try {
+    const storedRound = getRound(round.id)
+    if (!storedRound || storedRound.accountId !== round.accountId || storedRound.stage !== 'awaiting-pick') {
+      database.exec('COMMIT')
+      return { settled: false, round: storedRound ?? round, wallet: ensureWallet(round.accountId) }
+    }
+
+    const settledRound: GameRound = {
+      ...round,
+      stage: result === 'cashout' ? 'cashed-out' : 'won-all',
+    }
+    const wallet = ensureWallet(round.accountId)
+    const balanceBefore = wallet.balance
+    const balanceAfter = balanceBefore + settledRound.payout
+
+    saveRound(settledRound)
+    database.prepare('UPDATE wallets SET balance = ?, updated_at = ? WHERE account_id = ?')
+      .run(balanceAfter, new Date().toISOString(), round.accountId)
+    appendHistory(settledRound, result, settledRound.multiplier, settledRound.payout, balanceBefore, balanceAfter)
+    appendTransaction({
+      playerId: settledRound.playerId,
+      accountId: settledRound.accountId,
+      roundId: settledRound.id,
+      externalId: null,
+      kind: result === 'cashout' ? 'cashout' : 'max_win',
+      direction: 'credit',
+      status: 'completed',
+      amount: settledRound.payout,
+      currency: 'SATS',
+      provider: 'internal',
+      note: result === 'cashout' ? 'Round cashed out to game balance' : 'Round completed with max win',
+      metadata: { hitCount: settledRound.hitCount },
+      balanceBefore,
+      balanceAfter,
+      lightningAddress: wallet.lightningAddress,
+    })
+
+    database.exec('COMMIT')
+    return { settled: true, round: settledRound, wallet: ensureWallet(round.accountId) }
   } catch (error) {
     database.exec('ROLLBACK')
     throw error

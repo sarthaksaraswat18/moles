@@ -6,7 +6,7 @@ This is the `Node + TypeScript + Express` backend for the Moles mini-app, built 
 
 - `npm run dev` starts the API in watch mode
 - `npm run build` compiles TypeScript to `dist`
-- `npm test` runs backend ledger transaction tests
+- `npm test` runs backend wallet and game transaction tests
 - `npm run start` runs the compiled server
 
 ## Environment
@@ -17,7 +17,7 @@ Copy `.env.example` to `.env` and add your `Speed` secret API key.
 - `SPEED_WEBHOOK_SECRET` is required and must match the `x-speed-webhook-secret` header sent to the webhook endpoint
 - Use a `sk_test...` key while building against Speed test mode
 - `FRONTEND_ORIGIN` should match your mini-app frontend host
-- `LEDGER_DB_PATH` controls the SQLite database location. The default is `./data/ledger.db`
+- `LEDGER_DB_PATH` controls the SQLite database location. The default is `Backend/data/ledger.db`, independent of the server's launch directory
 
 For deposits to settle into the in-game balance, Speed must be able to reach your webhook endpoint at `POST /api/webhooks/speed/payments`, including the configured webhook secret header. During local development, expose the backend with a tunnel and register that public URL in your Speed dashboard.
 
@@ -63,7 +63,7 @@ The public game config deliberately returns multipliers but not server-side chan
 ## Notes
 
 - Edit `config/game-config.json` to change the multiplier and round chance tables. The backend reloads that file automatically on the next request, even when running the compiled `dist` server.
-- Wallets, rounds, payout history, and Speed transaction records are now persisted to `LEDGER_FILE_PATH`, so balances survive backend restarts
+- Wallets, rounds, payout history, and Speed transaction records are persisted to SQLite at `LEDGER_DB_PATH` (default `./data/ledger.db`). Round payouts and their completion records are committed atomically, so a backend interruption cannot leave a completed payout uncredited.
 - Deposits and withdrawals now depend on real Speed API credentials
 - Rate limiting, request-size limits, security headers, explicit production CORS, and webhook authentication are enabled
 - Wallets, rounds, payouts, and webhook events are persisted in SQLite with WAL mode and transactional invoice crediting. Configure backups for the database file and its WAL companion.

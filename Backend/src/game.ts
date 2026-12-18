@@ -48,16 +48,6 @@ function cloneTable(table: GameTable): GameTable {
   )
 }
 
-function cloneBetSizeChanceTables(tables: BetSizeChanceTables | undefined): BetSizeChanceTables | undefined {
-  if (!tables) {
-    return undefined
-  }
-
-  return Object.fromEntries(
-    Object.entries(tables).map(([betSize, table]) => [Number(betSize), cloneTable(table)]),
-  )
-}
-
 function cloneConfig(config: GameConfig): GameConfig {
   return {
     holeCount: config.holeCount,
@@ -68,6 +58,16 @@ function cloneConfig(config: GameConfig): GameConfig {
     roundChanceTable: cloneTable(config.roundChanceTable),
     betSizeChanceTables: cloneBetSizeChanceTables(config.betSizeChanceTables),
   }
+}
+
+function cloneBetSizeChanceTables(tables: BetSizeChanceTables | undefined): BetSizeChanceTables | undefined {
+  if (!tables) {
+    return undefined
+  }
+
+  return Object.fromEntries(
+    Object.entries(tables).map(([betSize, table]) => [Number(betSize), cloneTable(table)]),
+  )
 }
 
 function logConfigError(message: string): void {
@@ -106,25 +106,57 @@ function parseTable(value: unknown, field: string): GameTable {
   )
 }
 
-function parseBetSizeChanceTables(value: unknown, field: string): BetSizeChanceTables | undefined {
+function parseBetSizeChanceTables(value: unknown): BetSizeChanceTables | undefined {
   if (value === undefined || value === null) {
     return undefined
   }
 
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error(`${field} must be an object keyed by bet size.`)
+    throw new Error('betSizeChanceTables must be an object keyed by bet size.')
   }
 
   return Object.fromEntries(
-    Object.entries(value).map(([betSize, table]) => {
+    Object.entries(value).map(([betSize, rawTable]) => {
       const numericBetSize = Number(betSize)
       if (!Number.isFinite(numericBetSize) || numericBetSize <= 0) {
-        throw new Error(`${field} contains an invalid bet size: ${betSize}.`)
+        throw new Error(`betSizeChanceTables contains an invalid bet size: ${betSize}.`)
       }
 
-      return [numericBetSize, parseTable(table, `${field}[${betSize}]`)]
+      const table = parseTable(rawTable, `betSizeChanceTables[${betSize}]`)
+      for (const [moleCount, chances] of Object.entries(table)) {
+        if (chances.some((chance) => chance < 0 || chance > 1)) {
+          throw new Error(`betSizeChanceTables[${betSize}][${moleCount}] must contain probabilities between 0 and 1.`)
+        }
+      }
+
+      return [numericBetSize, table]
     }),
   )
+}
+
+function getChanceTableForBetAmount(config: GameConfig, betAmount: number): GameTable {
+  const tables = config.betSizeChanceTables
+  if (!tables || Object.keys(tables).length === 0) {
+    return config.roundChanceTable
+  }
+
+  const betSizes = Object.keys(tables).map(Number).sort((left, right) => left - right)
+  const exact = tables[betAmount]
+  if (exact) {
+    return exact
+  }
+
+  let closestBetSize = betSizes[0]
+  let closestDistance = Math.abs(closestBetSize - betAmount)
+  for (const betSize of betSizes.slice(1)) {
+    const distance = Math.abs(betSize - betAmount)
+    if (distance < closestDistance) {
+      closestBetSize = betSize
+      closestDistance = distance
+    }
+  }
+
+  return tables[closestBetSize] ?? config.roundChanceTable
 }
 
 function parseConfig(raw: unknown): GameConfig {
@@ -151,7 +183,7 @@ function parseConfig(raw: unknown): GameConfig {
     rtpTarget,
     multiplierTable: parseTable(rec.multiplierTable, 'multiplierTable'),
     roundChanceTable: parseTable(rec.roundChanceTable, 'roundChanceTable'),
-    betSizeChanceTables: parseBetSizeChanceTables(rec.betSizeChanceTables, 'betSizeChanceTables'),
+    betSizeChanceTables: parseBetSizeChanceTables(rec.betSizeChanceTables),
   }
 }
 
@@ -206,42 +238,53 @@ function randomUniqueHoles(holeCount: number, count: number, options?: { include
   return Array.from(result)
 }
 
-function getChanceTableForBetAmount(config: GameConfig, betAmount: number): GameTable {
-  const tables = config.betSizeChanceTables
-  if (!tables || Object.keys(tables).length === 0) {
-    return config.roundChanceTable
+function getRtpHitChance(config: GameConfig, moleCount: number): number {
+  if (!Number.isInteger(moleCount) || moleCount <= 0 || moleCount >= config.holeCount) {
+    throw new Error(`Unsupported mole count: ${moleCount}`)
   }
 
-  const betSizes = Object.keys(tables).map(Number).sort((left, right) => left - right)
-  const exact = tables[betAmount]
-  if (exact) {
-    return exact
-  }
-
-  let bestBetSize = betSizes[0]
-  let bestDelta = Math.abs(bestBetSize - betAmount)
-
-  for (const tier of betSizes.slice(1)) {
-    const delta = Math.abs(tier - betAmount)
-    if (delta < bestDelta) {
-      bestBetSize = tier
-      bestDelta = delta
-    }
-  }
-
-  return tables[bestBetSize] ?? config.roundChanceTable
+  return moleCount / config.holeCount
 }
 
-const MAX_PLAYER_PROFIT_SATS = 500
+function getRtpMultiplierTable(config: GameConfig): GameTable {
+  return Object.fromEntries(
+    Array.from({ length: config.holeCount - 1 }, (_, index) => {
+      const moleCount = index + 1
+      const hitChance = getRtpHitChance(config, moleCount)
+      const multipliers = Array.from(
+        { length: config.maxRounds },
+        (_, round) => config.rtpTarget / hitChance ** (round + 1),
+      )
+
+      return [moleCount, multipliers]
+    }),
+  )
+}
+
 const HOUSE_RTP_TARGET = 0.7
 
 export function getRoundHitChance(moleCount: number, round: number, betAmount?: number): number {
   const config = getGameConfig()
-  const chanceTable = typeof betAmount === 'number' && Number.isFinite(betAmount)
-    ? getChanceTableForBetAmount(config, betAmount)
-    : config.roundChanceTable
 
-  const roundChances = chanceTable[moleCount]
+  if (config.logicMode === 'rtp') {
+    if (!Number.isInteger(round) || round < 1 || round > config.maxRounds) {
+      throw new Error(`Unsupported round ${round} for mole count ${moleCount}`)
+    }
+
+    return getRtpHitChance(config, moleCount)
+  }
+
+  if (process.env.NODE_ENV === 'production' && typeof betAmount === 'number' && Number.isFinite(betAmount)) {
+    const betChanceTable = getChanceTableForBetAmount(config, betAmount)
+    const betChance = betChanceTable[moleCount]?.[round - 1]
+    if (typeof betChance !== 'number') {
+      throw new Error(`Unsupported round ${round} for mole count ${moleCount}`)
+    }
+
+    return Math.min(Math.max(betChance, 0), 1)
+  }
+
+  const roundChances = config.roundChanceTable[moleCount]
   if (!roundChances) {
     throw new Error(`Unsupported mole count: ${moleCount}`)
   }
@@ -251,22 +294,7 @@ export function getRoundHitChance(moleCount: number, round: number, betAmount?: 
     throw new Error(`Unsupported round ${round} for mole count ${moleCount}`)
   }
 
-  let effectiveChance = hitChance
-
-  if (typeof betAmount === 'number' && Number.isFinite(betAmount)) {
-    const multiplier = config.multiplierTable[moleCount]?.[round - 1]
-    if (typeof multiplier !== 'number') {
-      throw new Error(`Unsupported round ${round} for mole count ${moleCount}`)
-    }
-
-    const potentialPayout = Math.floor(betAmount * multiplier)
-    const potentialProfit = potentialPayout - betAmount
-    if (potentialProfit > MAX_PLAYER_PROFIT_SATS) {
-      effectiveChance *= MAX_PLAYER_PROFIT_SATS / potentialProfit
-    }
-  }
-
-  effectiveChance *= config.logicMode === 'rtp' ? config.rtpTarget : HOUSE_RTP_TARGET
+  const effectiveChance = hitChance * HOUSE_RTP_TARGET
 
   return Math.min(Math.max(effectiveChance, 0), 1)
 }
@@ -276,7 +304,11 @@ export function getMultiplier(moleCount: number, hitCount: number): number {
     return 0
   }
 
-  const multiplier = getGameConfig().multiplierTable[moleCount]?.[hitCount - 1]
+  const config = getGameConfig()
+  const multiplierTable = config.logicMode === 'rtp'
+    ? getRtpMultiplierTable(config)
+    : config.multiplierTable
+  const multiplier = multiplierTable[moleCount]?.[hitCount - 1]
   if (typeof multiplier !== 'number') {
     throw new Error(`Unsupported hit count ${hitCount} for mole count ${moleCount}`)
   }
@@ -300,11 +332,18 @@ export function getHoleCount(): number {
 }
 
 export function getMultiplierTable(): GameTable {
-  return cloneTable(getGameConfig().multiplierTable)
+  const config = getGameConfig()
+  return config.logicMode === 'rtp'
+    ? getRtpMultiplierTable(config)
+    : cloneTable(config.multiplierTable)
 }
 
 export function getRoundChanceTable(): GameTable {
   return cloneTable(getGameConfig().roundChanceTable)
+}
+
+export function getBetSizeChanceTables(): BetSizeChanceTables {
+  return cloneBetSizeChanceTables(getGameConfig().betSizeChanceTables) ?? {}
 }
 
 export function getGameLogicSettings(): { mode: 'current' | 'rtp'; rtpTarget: number } {
@@ -315,9 +354,3 @@ export function getGameLogicSettings(): { mode: 'current' | 'rtp'; rtpTarget: nu
   }
 }
 
-export function getBetSizeChanceTables(): Record<number, GameTable> {
-  const config = getGameConfig()
-  return cloneBetSizeChanceTables(config.betSizeChanceTables) ?? {
-    100: cloneTable(config.roundChanceTable),
-  }
-}

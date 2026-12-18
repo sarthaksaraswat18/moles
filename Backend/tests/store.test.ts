@@ -103,3 +103,29 @@ test('failed withdrawal returns the reserved amount to the current balance atomi
   assert.equal(wallet.pendingWithdrawal, null)
   assert.equal(store.listTransactions(accountId)[0]?.status, 'failed')
 })
+
+test('round payout and completion persist together and cannot be credited twice', () => {
+  const accountId = 'cashout-test-account'
+  store.updateWalletBalance(accountId, 100)
+  const round = makeRound(accountId, 'cashout-round')
+  const placement = store.placeBet(round)
+  assert.equal(placement.ok, true)
+  if (!placement.ok) return
+
+  round.hitCount = 1
+  round.currentRound = 2
+  round.multiplier = 3
+  round.payout = 60
+  store.saveRound(round)
+
+  const firstSettlement = store.settleRoundPayout(round, 'cashout')
+  assert.equal(firstSettlement.settled, true)
+  assert.equal(firstSettlement.wallet.balance, 140)
+  assert.equal(firstSettlement.round.stage, 'cashed-out')
+
+  const repeatedSettlement = store.settleRoundPayout(round, 'cashout')
+  assert.equal(repeatedSettlement.settled, false)
+  assert.equal(repeatedSettlement.wallet.balance, 140)
+  assert.equal(store.listHistory(accountId).length, 1)
+  assert.equal(store.listTransactions(accountId).filter((entry) => entry.kind === 'cashout').length, 1)
+})
