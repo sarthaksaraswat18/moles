@@ -23,6 +23,8 @@ import {
   createRoundId,
   creditProcessedTopUp,
   getLatestActiveRound,
+  settleRoundLoss,
+  exportLedgerSnapshot,
   getOrCreateWallet,
   getRound,
   listHistory,
@@ -284,6 +286,7 @@ app.get('/api/health', (_request, response) => {
     ok: true,
     service: 'moles-backend',
     paymentsRail: 'speed-wallet',
+    persistentLedger: process.env.RENDER !== 'true' || Boolean(process.env.LEDGER_DB_PATH),
     time: new Date().toISOString(),
   })
 })
@@ -700,36 +703,16 @@ app.post('/api/game/reveal', (request, response) => {
   })
 
   if (!hit) {
-    round.stage = 'lost'
-    round.multiplier = 0
-    round.payout = 0
-    saveRound(round)
-    const lossWallet = getOrCreateWallet(round.accountId)
-    appendHistory(round, 'loss', 0, 0, lossWallet.balance, lossWallet.balance)
-    appendTransaction({
-      playerId: round.playerId,
-      accountId: round.accountId,
-      roundId: round.id,
-      externalId: null,
-      kind: 'round_lost',
-      direction: 'debit',
-      status: 'completed',
-      amount: 0,
-      currency: 'SATS',
-      provider: 'internal',
-      note: 'Round lost',
-      metadata: {
-        selectedHole: holeIndex,
-      },
-      balanceBefore: lossWallet.balance,
-      balanceAfter: lossWallet.balance,
-      lightningAddress: lossWallet.lightningAddress ?? null,
-    })
+    const lossSettlement = settleRoundLoss(round, holeIndex)
+    if (!lossSettlement.settled) {
+      response.status(409).json(badRequest('This round has already been settled.'))
+      return
+    }
 
     response.json({
       hit: false,
-      walletBalance: getOrCreateWallet(round.accountId).balance,
-      round: getPublicRoundState(round),
+      walletBalance: lossSettlement.wallet.balance,
+      round: getPublicRoundState(lossSettlement.round),
     })
     return
   }
@@ -971,6 +954,27 @@ app.use((error: unknown, _request: express.Request, response: express.Response, 
     error: 'Internal server error.',
   })
 })
+
+const ledgerBackupPath = process.env.LEDGER_BACKUP_PATH?.trim()
+  ? process.env.LEDGER_BACKUP_PATH.trim()
+  : process.env.RENDER === 'true'
+    ? '/var/data/backups/ledger-latest.json'
+    : null
+
+function createLedgerBackup(): void {
+  if (!ledgerBackupPath) return
+
+  try {
+    exportLedgerSnapshot(ledgerBackupPath)
+  } catch (error) {
+    console.warn('Unable to create ledger snapshot:', error instanceof Error ? error.message : error)
+  }
+}
+
+createLedgerBackup()
+if (ledgerBackupPath) {
+  cron.schedule('0 3 * * *', createLedgerBackup)
+}
 
 app.listen(port, () => {
   console.log(`Moles backend running on http://localhost:${port}`)

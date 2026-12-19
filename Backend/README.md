@@ -18,6 +18,19 @@ Copy `.env.example` to `.env` and add your `Speed` secret API key.
 - Use a `sk_test...` key while building against Speed test mode
 - `FRONTEND_ORIGIN` should match your mini-app frontend host
 - `LEDGER_DB_PATH` controls the SQLite database location. The default is `Backend/data/ledger.db`, independent of the server's launch directory
+- `LEDGER_BACKUP_PATH` controls where JSON migration/recovery snapshots are written. On Render, it defaults to `/var/data/backups/ledger-latest.json`.
+
+### Render persistence
+
+Render's application filesystem is ephemeral unless a persistent disk is attached. For a web service using this SQLite ledger:
+
+1. Attach a persistent disk to the backend service with mount path `/var/data`.
+2. Set `LEDGER_DB_PATH` to `/var/data/ledger.db` in the service's environment.
+3. Keep the service at one instance; Render disks are not shared across instances.
+
+The backend refuses to start on Render if `LEDGER_DB_PATH` is missing or outside `/var/data`, avoiding a silent fallback to a disposable database. Existing balances can only survive deploys if the database file is on the persistent disk; this change cannot recover balances already lost from an ephemeral filesystem.
+
+The backend creates a JSON ledger snapshot at startup and daily at 03:00. The snapshot contains wallets, active rounds, history, transactions, and processed invoices. Use it for migration/recovery before switching to a fresh SQLite database, and keep Render disk snapshots enabled as the primary database backup.
 
 For deposits to settle into the in-game balance, Speed must be able to reach your webhook endpoint at `POST /api/webhooks/speed/payments`, including the configured webhook secret header. During local development, expose the backend with a tunnel and register that public URL in your Speed dashboard.
 

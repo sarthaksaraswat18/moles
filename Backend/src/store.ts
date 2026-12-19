@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync } from 'fs'
-import { dirname, resolve } from 'path'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
+import { dirname, isAbsolute, relative, resolve } from 'path'
 import { randomUUID } from 'crypto'
 import { DatabaseSync } from 'node:sqlite'
 
@@ -27,9 +27,24 @@ export type PlaceBetResult =
   | { ok: true; round: GameRound; wallet: PlayerWallet }
   | { ok: false; reason: 'active-round' | 'insufficient-balance'; wallet: PlayerWallet }
 
-const databasePath = process.env.LEDGER_DB_PATH?.trim()
-  ? resolve(process.env.LEDGER_DB_PATH)
+const configuredDatabasePath = process.env.LEDGER_DB_PATH?.trim()
+const isRender = process.env.RENDER === 'true'
+
+if (isRender && !configuredDatabasePath) {
+  throw new Error('Render requires LEDGER_DB_PATH=/var/data/ledger.db and a persistent disk mounted at /var/data.')
+}
+
+const databasePath = configuredDatabasePath
+  ? resolve(configuredDatabasePath)
   : resolve(__dirname, '..', 'data', 'ledger.db')
+
+if (isRender) {
+  const pathOnPersistentDisk = relative('/var/data', databasePath)
+  if (pathOnPersistentDisk.startsWith('..') || isAbsolute(pathOnPersistentDisk)) {
+    throw new Error('On Render, LEDGER_DB_PATH must be inside /var/data, the persistent disk mount.')
+  }
+}
+
 const legacyLedgerPath = process.env.LEDGER_FILE_PATH?.trim()
   ? resolve(process.env.LEDGER_FILE_PATH)
   : resolve(__dirname, '..', 'data', 'ledger.json')
@@ -202,6 +217,35 @@ export function getOrCreateWallet(accountId: string, lightningAddress?: string |
   return ensureWallet(accountId, lightningAddress)
 }
 
+export function exportLedgerSnapshot(destinationPath: string): string {
+  mkdirSync(dirname(destinationPath), { recursive: true })
+
+  const walletRows = database.prepare('SELECT * FROM wallets').all() as Record<string, unknown>[]
+  const roundRows = database.prepare('SELECT data_json FROM rounds').all() as Array<{ data_json: string }>
+  const historyRows = database.prepare('SELECT data_json FROM history').all() as Array<{ data_json: string }>
+  const transactionRows = database.prepare('SELECT data_json FROM transactions').all() as Array<{ data_json: string }>
+  const invoiceRows = database.prepare('SELECT * FROM processed_invoices').all() as Array<{ invoice_id: string; purpose: string; wallet_id: string | null; amount_sats: number; processed_at: string }>
+
+  const snapshot: LegacyLedger = {
+    wallets: Object.fromEntries(walletRows.map((row) => [String(row.account_id), toWallet(row)])),
+    rounds: Object.fromEntries(roundRows.map((row) => {
+      const round = parseJson<GameRound>(row.data_json)
+      return [round.id, round]
+    })),
+    history: historyRows.map((row) => parseJson<HistoryEntry>(row.data_json)),
+    transactions: transactionRows.map((row) => parseJson<TransactionEntry>(row.data_json)),
+    processedInvoices: Object.fromEntries(invoiceRows.map((row) => [row.invoice_id, {
+      purpose: row.purpose,
+      walletId: row.wallet_id,
+      amountSats: row.amount_sats,
+      processedAt: row.processed_at,
+    }])),
+  }
+
+  writeFileSync(destinationPath, JSON.stringify(snapshot, null, 2), 'utf8')
+  return destinationPath
+}
+
 export function closeStore(): void {
   database.close()
 }
@@ -355,6 +399,55 @@ export function rollbackFailedWithdrawal(accountId: string, amountSats: number, 
   }
 }
 
+export function settleRoundLoss(round: GameRound, selectedHole: number): {
+  settled: boolean
+  round: GameRound
+  wallet: PlayerWallet
+} {
+  database.exec('BEGIN IMMEDIATE')
+  try {
+    const storedRound = getRound(round.id)
+    if (!storedRound || storedRound.accountId !== round.accountId || storedRound.stage !== 'awaiting-pick') {
+      database.exec('COMMIT')
+      return { settled: false, round: storedRound ?? round, wallet: ensureWallet(round.accountId) }
+    }
+
+    const settledRound: GameRound = {
+      ...round,
+      stage: 'lost',
+      multiplier: 0,
+      payout: 0,
+    }
+    const wallet = ensureWallet(round.accountId)
+
+    saveRound(settledRound)
+    appendHistory(settledRound, 'loss', 0, 0, wallet.balance, wallet.balance)
+    appendTransaction({
+      playerId: settledRound.playerId,
+      accountId: settledRound.accountId,
+      roundId: settledRound.id,
+      externalId: null,
+      kind: 'round_lost',
+      direction: 'debit',
+      status: 'completed',
+      amount: 0,
+      currency: 'SATS',
+      provider: 'internal',
+      note: 'Round lost',
+      metadata: { selectedHole },
+      balanceBefore: wallet.balance,
+      balanceAfter: wallet.balance,
+      lightningAddress: wallet.lightningAddress ?? null,
+    })
+
+    database.exec('COMMIT')
+    return { settled: true, round: settledRound, wallet: ensureWallet(round.accountId) }
+  } catch (error) {
+    database.exec('ROLLBACK')
+    throw error
+  }
+}
+
 export function settleRoundPayout(round: GameRound, result: 'cashout' | 'max-win'): {
   settled: boolean
   round: GameRound
@@ -452,9 +545,9 @@ export function updateTransactionStatus(externalId: string, kind: TransactionKin
   return transaction
 }
 
-export function listHistory(playerId?: string): HistoryEntry[] {
-  const rows = playerId
-    ? database.prepare('SELECT data_json FROM history WHERE player_id = ? ORDER BY created_at DESC').all(playerId)
+export function listHistory(accountId?: string): HistoryEntry[] {
+  const rows = accountId
+    ? database.prepare('SELECT data_json FROM history WHERE account_id = ? ORDER BY created_at DESC').all(accountId)
     : database.prepare('SELECT data_json FROM history ORDER BY created_at DESC').all()
   return (rows as Array<{ data_json: string }>).map((row) => parseJson<HistoryEntry>(row.data_json))
 }

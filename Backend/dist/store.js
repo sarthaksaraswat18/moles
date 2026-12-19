@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.getOrCreateWallet = getOrCreateWallet;
+exports.exportLedgerSnapshot = exportLedgerSnapshot;
 exports.closeStore = closeStore;
 exports.syncWalletContext = syncWalletContext;
 exports.bindWalletLightningAddress = bindWalletLightningAddress;
@@ -11,6 +12,7 @@ exports.creditProcessedTopUp = creditProcessedTopUp;
 exports.updateWalletBalance = updateWalletBalance;
 exports.placeBet = placeBet;
 exports.rollbackFailedWithdrawal = rollbackFailedWithdrawal;
+exports.settleRoundLoss = settleRoundLoss;
 exports.settleRoundPayout = settleRoundPayout;
 exports.saveRound = saveRound;
 exports.createRoundId = createRoundId;
@@ -26,9 +28,20 @@ const fs_1 = require("fs");
 const path_1 = require("path");
 const crypto_1 = require("crypto");
 const node_sqlite_1 = require("node:sqlite");
-const databasePath = process.env.LEDGER_DB_PATH?.trim()
-    ? (0, path_1.resolve)(process.env.LEDGER_DB_PATH)
+const configuredDatabasePath = process.env.LEDGER_DB_PATH?.trim();
+const isRender = process.env.RENDER === 'true';
+if (isRender && !configuredDatabasePath) {
+    throw new Error('Render requires LEDGER_DB_PATH=/var/data/ledger.db and a persistent disk mounted at /var/data.');
+}
+const databasePath = configuredDatabasePath
+    ? (0, path_1.resolve)(configuredDatabasePath)
     : (0, path_1.resolve)(__dirname, '..', 'data', 'ledger.db');
+if (isRender) {
+    const pathOnPersistentDisk = (0, path_1.relative)('/var/data', databasePath);
+    if (pathOnPersistentDisk.startsWith('..') || (0, path_1.isAbsolute)(pathOnPersistentDisk)) {
+        throw new Error('On Render, LEDGER_DB_PATH must be inside /var/data, the persistent disk mount.');
+    }
+}
 const legacyLedgerPath = process.env.LEDGER_FILE_PATH?.trim()
     ? (0, path_1.resolve)(process.env.LEDGER_FILE_PATH)
     : (0, path_1.resolve)(__dirname, '..', 'data', 'ledger.json');
@@ -183,6 +196,31 @@ importLegacyLedgerIfNeeded();
 function getOrCreateWallet(accountId, lightningAddress) {
     return ensureWallet(accountId, lightningAddress);
 }
+function exportLedgerSnapshot(destinationPath) {
+    (0, fs_1.mkdirSync)((0, path_1.dirname)(destinationPath), { recursive: true });
+    const walletRows = database.prepare('SELECT * FROM wallets').all();
+    const roundRows = database.prepare('SELECT data_json FROM rounds').all();
+    const historyRows = database.prepare('SELECT data_json FROM history').all();
+    const transactionRows = database.prepare('SELECT data_json FROM transactions').all();
+    const invoiceRows = database.prepare('SELECT * FROM processed_invoices').all();
+    const snapshot = {
+        wallets: Object.fromEntries(walletRows.map((row) => [String(row.account_id), toWallet(row)])),
+        rounds: Object.fromEntries(roundRows.map((row) => {
+            const round = parseJson(row.data_json);
+            return [round.id, round];
+        })),
+        history: historyRows.map((row) => parseJson(row.data_json)),
+        transactions: transactionRows.map((row) => parseJson(row.data_json)),
+        processedInvoices: Object.fromEntries(invoiceRows.map((row) => [row.invoice_id, {
+                purpose: row.purpose,
+                walletId: row.wallet_id,
+                amountSats: row.amount_sats,
+                processedAt: row.processed_at,
+            }])),
+    };
+    (0, fs_1.writeFileSync)(destinationPath, JSON.stringify(snapshot, null, 2), 'utf8');
+    return destinationPath;
+}
 function closeStore() {
     database.close();
 }
@@ -324,6 +362,48 @@ function rollbackFailedWithdrawal(accountId, amountSats, transactionId) {
         throw error;
     }
 }
+function settleRoundLoss(round, selectedHole) {
+    database.exec('BEGIN IMMEDIATE');
+    try {
+        const storedRound = getRound(round.id);
+        if (!storedRound || storedRound.accountId !== round.accountId || storedRound.stage !== 'awaiting-pick') {
+            database.exec('COMMIT');
+            return { settled: false, round: storedRound ?? round, wallet: ensureWallet(round.accountId) };
+        }
+        const settledRound = {
+            ...round,
+            stage: 'lost',
+            multiplier: 0,
+            payout: 0,
+        };
+        const wallet = ensureWallet(round.accountId);
+        saveRound(settledRound);
+        appendHistory(settledRound, 'loss', 0, 0, wallet.balance, wallet.balance);
+        appendTransaction({
+            playerId: settledRound.playerId,
+            accountId: settledRound.accountId,
+            roundId: settledRound.id,
+            externalId: null,
+            kind: 'round_lost',
+            direction: 'debit',
+            status: 'completed',
+            amount: 0,
+            currency: 'SATS',
+            provider: 'internal',
+            note: 'Round lost',
+            metadata: { selectedHole },
+            balanceBefore: wallet.balance,
+            balanceAfter: wallet.balance,
+            lightningAddress: wallet.lightningAddress ?? null,
+        });
+        database.exec('COMMIT');
+        return { settled: true, round: settledRound, wallet: ensureWallet(round.accountId) };
+    }
+    catch (error) {
+        database.exec('ROLLBACK');
+        throw error;
+    }
+}
 function settleRoundPayout(round, result) {
     database.exec('BEGIN IMMEDIATE');
     try {
@@ -408,9 +488,9 @@ function updateTransactionStatus(externalId, kind, status) {
     database.prepare('UPDATE transactions SET status = ?, data_json = ? WHERE id = ?').run(status, JSON.stringify(transaction), row.id);
     return transaction;
 }
-function listHistory(playerId) {
-    const rows = playerId
-        ? database.prepare('SELECT data_json FROM history WHERE player_id = ? ORDER BY created_at DESC').all(playerId)
+function listHistory(accountId) {
+    const rows = accountId
+        ? database.prepare('SELECT data_json FROM history WHERE account_id = ? ORDER BY created_at DESC').all(accountId)
         : database.prepare('SELECT data_json FROM history ORDER BY created_at DESC').all();
     return rows.map((row) => parseJson(row.data_json));
 }

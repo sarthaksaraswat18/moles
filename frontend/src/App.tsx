@@ -34,7 +34,7 @@ const BOTTOM_ROW_HOLES = [5, 6]
 const MOLE_OPTIONS = [1, 2, 3, 4, 5, 6]
 const BET_PRESETS = [20, 100, 300, 500, 1000, 5000, 10000]
 
-type ControlMode = 'manual' | 'auto'
+type FeedbackSound = 'hit' | 'miss' | 'win'
 type HoleVisualState = 'hidden' | 'selected' | 'hit' | 'miss' | 'mole-reveal'
 type RoundStage = 'setup' | 'awaiting-pick' | 'revealing-hit' | 'lost' | 'cashed-out' | 'won-all'
 type WalletSource = 'speed-wallet' | 'local-dev'
@@ -683,16 +683,10 @@ function MoleArtwork() {
 function App() {
   const bootstrapContext = useMemo(() => parseBootstrapContext(), [])
   const autoAdvanceTimeoutRef = useRef<number | null>(null)
-  const autoNextRoundTimeoutRef = useRef<number | null>(null)
-  const autoTurnRef = useRef<() => void>(() => {})
-  const autoPlayActiveRef = useRef(false)
   const hammerTimeoutRef = useRef<number | null>(null)
   const paymentWindowRef = useRef<Window | null>(null)
-  const [controlMode, setControlMode] = useState<ControlMode>('manual')
-  const [autoStopAfterHits, setAutoStopAfterHits] = useState(1)
-  const [autoRoundsPerRun, setAutoRoundsPerRun] = useState(10)
-  const [autoRoundsRemaining, setAutoRoundsRemaining] = useState(0)
-  const [autoPlayActive, setAutoPlayActive] = useState(false)
+  const audioContextRef = useRef<AudioContext | null>(null)
+  const [soundEnabled, setSoundEnabled] = useState(true)
   const [betAmount, setBetAmount] = useState(DEFAULT_BET)
   const [moleCount, setMoleCount] = useState(DEFAULT_MOLES)
   const [withdrawAmount, setWithdrawAmount] = useState('')
@@ -709,9 +703,13 @@ function App() {
       Boolean(readLightningAddressFromLocation() || bootstrapContext.lightningAddress),
   )
   const [wallet, setWallet] = useState<PlayerWallet | null>(() => createFallbackWallet(bootstrapContext))
+  const [walletLoaded, setWalletLoaded] = useState(false)
   const [transactions, setTransactions] = useState<TransactionEntry[]>([])
   const [roundHistory, setRoundHistory] = useState<GameHistoryEntry[]>([])
+  const [historyLoaded, setHistoryLoaded] = useState(false)
+  const [historyLoadError, setHistoryLoadError] = useState<string | null>(null)
   const [activeGame, setActiveGame] = useState<ActiveGame | null>(null)
+  const [winResult, setWinResult] = useState<{ multiplier: number; payout: number } | null>(null)
   const [struckHole, setStruckHole] = useState<number | null>(null)
   const [multiplierTable, setMultiplierTable] = useState(MULTIPLIER_TABLE)
   const [maxRounds, setMaxRounds] = useState(MAX_ROUNDS)
@@ -722,7 +720,7 @@ function App() {
   const [verifyLoading, setVerifyLoading] = useState(false)
   const [payButtonLoading, setPayButtonLoading] = useState(false)
   const [flashMessage, setFlashMessage] = useState(
-    'Connecting to the backend wallet ledger and loading your current balance.',
+    'Loading your wallet balance…',
   )
   const [isRefreshingWallet, setIsRefreshingWallet] = useState(false)
   const [isDepositing, setIsDepositing] = useState(false)
@@ -743,24 +741,61 @@ function App() {
   const currentPayout = activeGame?.stage === 'lost' ? 0 : Math.floor(gameBetAmount * currentMultiplier)
   const isBusy = isDepositing || isWithdrawing || isStartingRound || isRevealing || isCashingOut
   const canPickHole = Boolean(activeGame && activeGame.stage === 'awaiting-pick' && !isBusy)
-  const canAdjustControls = (!activeGame || activeGame.stage === 'setup') && !isBusy
-  const showSetupActions = !activeGame || activeGame.stage === 'setup'
+  const isFinishedRound = activeGame?.stage === 'lost'
+    || activeGame?.stage === 'cashed-out'
+    || activeGame?.stage === 'won-all'
+  const canAdjustControls = (!activeGame || activeGame.stage === 'setup' || isFinishedRound) && !isBusy
+  const showSetupActions = !activeGame || activeGame.stage === 'setup' || isFinishedRound
   const showCashoutAction = Boolean(
     activeGame &&
       (activeGame.stage === 'awaiting-pick' || activeGame.stage === 'revealing-hit') &&
       activeGame.hitCount > 0,
   )
-  const showResetAction =
-    activeGame?.stage === 'lost' ||
-    activeGame?.stage === 'cashed-out' ||
-    activeGame?.stage === 'won-all'
   const connectedLightningAddress =
     getOptionalString(lightningAddress) ?? wallet?.lightningAddress ?? bootstrapContext.lightningAddress
   const displayLightningAddress = formatDisplayLightningAddress(connectedLightningAddress ?? '')
 
-  function setAutoPlayRunning(isActive: boolean) {
-    autoPlayActiveRef.current = isActive
-    setAutoPlayActive(isActive)
+  function setGameSoundsEnabled(enabled: boolean) {
+    setSoundEnabled(enabled)
+    if (typeof window.AudioContext === 'undefined') {
+      return
+    }
+
+    audioContextRef.current ??= new window.AudioContext()
+    void (enabled ? audioContextRef.current.resume() : audioContextRef.current.suspend())
+  }
+
+  function playGameSound(sound: FeedbackSound) {
+    const context = audioContextRef.current
+    if (!soundEnabled || !context || context.state === 'closed') {
+      return
+    }
+
+    if (context.state === 'suspended') {
+      void context.resume()
+    }
+
+    const notes = sound === 'hit'
+      ? [620, 830]
+      : sound === 'miss'
+        ? [330, 220]
+        : [523, 659, 784]
+    const now = context.currentTime
+
+    notes.forEach((frequency, index) => {
+      const startAt = now + index * 0.075
+      const oscillator = context.createOscillator()
+      const gain = context.createGain()
+      oscillator.type = 'sine'
+      oscillator.frequency.setValueAtTime(frequency, startAt)
+      gain.gain.setValueAtTime(0.0001, startAt)
+      gain.gain.exponentialRampToValueAtTime(sound === 'miss' ? 0.035 : 0.045, startAt + 0.012)
+      gain.gain.exponentialRampToValueAtTime(0.0001, startAt + 0.16)
+      oscillator.connect(gain)
+      gain.connect(context.destination)
+      oscillator.start(startAt)
+      oscillator.stop(startAt + 0.17)
+    })
   }
 
   const paymentUrl = useMemo(() => {
@@ -894,7 +929,7 @@ function App() {
         contextQuery.set('bal_usdt', String(bootstrapContext.balanceUsdt))
       }
 
-      const [contextResponse, historyResponse] = await Promise.all([
+      const [contextResult, historyResult] = await Promise.allSettled([
         fetchJson<WalletContextResponse>(`/api/wallet/context?${contextQuery.toString()}`, {
           method: 'GET',
           headers: {},
@@ -905,13 +940,21 @@ function App() {
         }),
       ])
 
-      setWallet(contextResponse.wallet)
-      setTransactions(historyResponse.transactions)
-      setRoundHistory(historyResponse.rounds)
-    } catch (error) {
-      if (!silent) {
-        setFlashMessage(error instanceof Error ? error.message : 'Unable to refresh wallet state.')
+      if (contextResult.status === 'fulfilled') {
+        setWallet(contextResult.value.wallet)
+        setWalletLoaded(true)
+      } else if (!silent) {
+        setFlashMessage(contextResult.reason instanceof Error ? contextResult.reason.message : 'Unable to refresh wallet balance.')
       }
+
+      if (historyResult.status === 'fulfilled') {
+        setTransactions(historyResult.value.transactions ?? [])
+        setRoundHistory(historyResult.value.rounds ?? [])
+        setHistoryLoadError(null)
+      } else {
+        setHistoryLoadError(historyResult.reason instanceof Error ? historyResult.reason.message : 'Unable to load history.')
+      }
+      setHistoryLoaded(true)
     } finally {
       if (!silent) {
         setIsRefreshingWallet(false)
@@ -933,7 +976,7 @@ function App() {
 
       if (response.round) {
         setActiveGame(mapBackendRoundToActiveGame(response.round))
-        setFlashMessage(`Round ${response.round.currentRound} is still active on the backend. Pick a hole or cash out.`)
+        setFlashMessage(`Round ${response.round.currentRound} is active. Pick a hole or cash out.`)
       }
     } catch {
       // Keep bootstrapping without blocking the UI.
@@ -944,9 +987,6 @@ function App() {
     () => () => {
       clearAutoAdvanceTimeout()
       clearHammerTimeout()
-      if (autoNextRoundTimeoutRef.current !== null) {
-        window.clearTimeout(autoNextRoundTimeoutRef.current)
-      }
     },
     [],
   )
@@ -1073,7 +1113,7 @@ function App() {
 
       setFlashMessage(
         bootstrapContext.source === 'speed-wallet'
-          ? 'Speed Wallet session connected. Deposits, gameplay, and withdrawals now run through the backend ledger.'
+          ? 'Speed Wallet connected.'
           : 'Standalone session loaded. Open this inside Speed Wallet to connect the embedded wallet flow.',
       )
     }
@@ -1090,26 +1130,24 @@ function App() {
     }
   }, [bootstrapContext])
 
-  async function startGame(autoPlay = false) {
+  async function startGame() {
     if (betAmount <= 0) {
-      setAutoPlayRunning(false)
       setFlashMessage('Enter a bet amount greater than 0.')
       return
     }
 
     if (moleCount < 1 || moleCount >= holeCount) {
-      setAutoPlayRunning(false)
       setFlashMessage(`Choose between 1 and ${holeCount - 1} moles.`)
       return
     }
 
     if ((wallet?.balance ?? 0) < betAmount) {
-      setAutoPlayRunning(false)
       setFlashMessage('Not enough balance. Deposit sats before placing a bet.')
       return
     }
 
     setIsStartingRound(true)
+    setWinResult(null)
     clearAutoAdvanceTimeout()
     clearHammerTimeout()
     setStruckHole(null)
@@ -1128,12 +1166,8 @@ function App() {
       applyWalletBalance(response.walletBalance)
       setActiveGame(mapBackendRoundToActiveGame(response.round))
       void refreshWalletSummary({ silent: true })
-      setAutoPlayRunning(autoPlay && autoPlayActiveRef.current)
-      setFlashMessage(autoPlay
-        ? 'Auto-play started. It will cash out at your selected hit count.'
-        : 'Bet placed on the backend. Pick a hole to reveal whether the mole is there.')
+      setFlashMessage('Round started. Pick a hole.')
     } catch (error) {
-      setAutoPlayRunning(false)
       setFlashMessage(error instanceof Error ? error.message : 'Unable to start a round.')
     } finally {
       setIsStartingRound(false)
@@ -1168,24 +1202,26 @@ function App() {
       void refreshWalletSummary({ silent: true })
 
       if (!response.hit) {
+        playGameSound('miss')
+        setWinResult(null)
         setActiveGame(mapResolvedRoundToVisualGame(response.round, 'lost'))
-        setFlashMessage('Missed. The mole popped out of a different hole and the backend locked the round as a loss.')
-        queueNextAutoRound()
+        setFlashMessage('Missed. Round over. Change your settings or tap Bet to play again.')
         return
       }
 
       if (response.round.stage === 'won-all') {
+        playGameSound('win')
+        setWinResult({ multiplier: response.round.multiplier, payout: response.round.payout })
         setActiveGame(mapResolvedRoundToVisualGame(response.round, 'won-all'))
-        setFlashMessage(`Perfect run. You cleared all ${maxRounds} rounds and the backend credited ${formatSats(response.round.payout)} sats.`)
-        queueNextAutoRound()
+        setFlashMessage(`Perfect run. You cleared all ${maxRounds} rounds.`)
         return
       }
 
+      playGameSound('hit')
       setActiveGame(mapResolvedRoundToVisualGame(response.round, 'revealing-hit'))
-      setFlashMessage(`Hit confirmed on the backend. ${response.round.moleCount} moles revealed. Preparing round ${response.round.currentRound}.`)
+      setFlashMessage('Hit! Choose another hole or cash out.')
       autoAdvanceTimeoutRef.current = window.setTimeout(() => {
         setActiveGame(mapBackendRoundToActiveGame(response.round))
-        setFlashMessage(`Round ${response.round.currentRound} is live. Pick another hole or cash out any time.`)
         autoAdvanceTimeoutRef.current = null
       }, 850)
     } catch (error) {
@@ -1222,29 +1258,14 @@ function App() {
         ...mapBackendRoundToActiveGame(response.round),
         stage: 'cashed-out',
       })
+      setWinResult({ multiplier: response.round.multiplier, payout: response.round.payout })
+      playGameSound('win')
       setFlashMessage(`Cashed out ${formatSats(response.round.payout)} sats at ${formatMultiplier(response.round.multiplier)}.`)
-      queueNextAutoRound()
     } catch (error) {
-      setAutoPlayRunning(false)
       setFlashMessage(error instanceof Error ? error.message : 'Unable to cash out this round.')
     } finally {
       setIsCashingOut(false)
     }
-  }
-
-  function resetGame() {
-    clearAutoAdvanceTimeout()
-    clearHammerTimeout()
-    if (autoNextRoundTimeoutRef.current !== null) {
-      window.clearTimeout(autoNextRoundTimeoutRef.current)
-      autoNextRoundTimeoutRef.current = null
-    }
-    setAutoPlayActive(false)
-    setAutoRoundsRemaining(0)
-    setStruckHole(null)
-    setActiveGame(null)
-    void refreshWalletSummary({ silent: true })
-    setFlashMessage('Board reset. Adjust your bet settings and place another backend-backed round.')
   }
 
   async function requestDeposit(amount: number) {
@@ -1373,45 +1394,6 @@ function App() {
     pickHole(getRandomHoleIndex(holeCount))
   }
 
-  function queueNextAutoRound() {
-    if (!autoPlayActiveRef.current) {
-      return
-    }
-
-    if (autoRoundsRemaining <= 0) {
-      setAutoPlayRunning(false)
-      return
-    }
-
-    setAutoRoundsRemaining((remaining) => remaining - 1)
-    autoNextRoundTimeoutRef.current = window.setTimeout(() => {
-      autoNextRoundTimeoutRef.current = null
-      void startGame(true)
-    }, 700)
-  }
-
-  autoTurnRef.current = () => {
-    if (!activeGame || activeGame.stage !== 'awaiting-pick' || isBusy) {
-      return
-    }
-
-    if (activeGame.hitCount >= autoStopAfterHits) {
-      void cashOut()
-      return
-    }
-
-    void pickHole(getRandomHoleIndex(holeCount))
-  }
-
-  useEffect(() => {
-    if (!autoPlayActive || activeGame?.stage !== 'awaiting-pick' || isBusy) {
-      return
-    }
-
-    const timerId = window.setTimeout(() => autoTurnRef.current(), 350)
-    return () => window.clearTimeout(timerId)
-  }, [autoPlayActive, activeGame?.id, activeGame?.stage, activeGame?.hitCount, isBusy])
-
   function renderHole(holeIndex: number) {
     const state = getHoleState(activeGame, holeIndex)
     const showMole = state === 'hit' || state === 'mole-reveal'
@@ -1464,17 +1446,13 @@ function App() {
 
   const primaryActionLabel = showSetupActions
     ? isStartingRound
-      ? 'Placing Bet…'
-      : controlMode === 'auto'
-        ? 'Start Auto'
-        : 'Place Bet'
+      ? 'Starting…'
+      : 'Bet'
     : showCashoutAction
       ? isCashingOut
         ? 'Cashing Out…'
         : `Cash Out · ${formatSats(currentPayout)} sats`
-      : showResetAction
-        ? 'New Bet'
-        : canPickHole
+      : canPickHole
           ? isRevealing
             ? 'Revealing…'
             : 'Pick a Hole'
@@ -1482,23 +1460,12 @@ function App() {
 
   const handlePrimaryAction = () => {
     if (showSetupActions) {
-      if (controlMode === 'auto') {
-        setAutoRoundsRemaining(autoRoundsPerRun - 1)
-        setAutoPlayRunning(true)
-      } else {
-        setAutoPlayRunning(false)
-      }
-      void startGame(controlMode === 'auto')
+      void startGame()
       return
     }
 
     if (showCashoutAction) {
       void cashOut()
-      return
-    }
-
-    if (showResetAction) {
-      resetGame()
       return
     }
 
@@ -1508,13 +1475,13 @@ function App() {
   }
 
   const primaryDisabled =
-    showSetupActions
+    !walletLoaded
+      ? true
+      : showSetupActions
       ? isStartingRound
       : showCashoutAction
         ? isCashingOut
-        : showResetAction
-          ? false
-          : !canPickHole || isRevealing
+        : !canPickHole || isRevealing
 
   return (
     <div className="shell">
@@ -1527,6 +1494,16 @@ function App() {
               : displayLightningAddress.trim() || 'Set lightning address in Add Cash'}
           </div>
         </div>
+        <button
+          type="button"
+          className="soundToggle"
+          aria-pressed={soundEnabled}
+          onClick={() => setGameSoundsEnabled(!soundEnabled)}
+          title={soundEnabled ? 'Mute game sounds' : 'Unmute game sounds'}
+          aria-label={soundEnabled ? 'Mute game sounds' : 'Unmute game sounds'}
+        >
+          <span aria-hidden="true">{soundEnabled ? '🔊' : '🔇'}</span>
+        </button>
         <div className={`conn ${bootstrapContext.source === 'speed-wallet' ? 'ok' : 'neutral'}`}>
           {bootstrapContext.source === 'speed-wallet'
             ? `Connected (${shortenMiddle(bootstrapContext.accountId, 3)})`
@@ -1536,72 +1513,15 @@ function App() {
 
       <div className="layout">
         <aside className="panel">
-          <div className="panelHeaderRow">
-            <div className="panelTitle">Controls</div>
-            <div className="modeTabs" role="tablist" aria-label="Play mode">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={controlMode === 'manual'}
-                className={`modeTab ${controlMode === 'manual' ? 'modeTabActive' : ''}`}
-                onClick={() => {
-                  setControlMode('manual')
-                  setAutoPlayRunning(false)
-                  setAutoRoundsRemaining(0)
-                  if (autoNextRoundTimeoutRef.current !== null) {
-                    window.clearTimeout(autoNextRoundTimeoutRef.current)
-                    autoNextRoundTimeoutRef.current = null
-                  }
-                }}
-              >
-                Manual
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={controlMode === 'auto'}
-                className={`modeTab ${controlMode === 'auto' ? 'modeTabActive' : ''}`}
-                onClick={() => {
-                  setControlMode('auto')
-                  if (activeGame?.stage === 'awaiting-pick' || activeGame?.stage === 'revealing-hit') {
-                    setAutoPlayRunning(true)
-                    setAutoRoundsRemaining(0)
-                  }
-                }}
-              >
-                Auto
-              </button>
-            </div>
-          </div>
+          <button
+            type="button"
+            className={`primary primaryTop ${showCashoutAction ? 'primaryCashout' : ''}`}
+            onClick={handlePrimaryAction}
+            disabled={primaryDisabled}
+          >
+            {!walletLoaded ? 'Loading wallet…' : primaryActionLabel}
+          </button>
 
-          {controlMode === 'auto' ? (
-            <div className="field autoControls">
-              <label className="fieldLabel" htmlFor="auto-stop-after">Cash out after hits</label>
-              <select
-                id="auto-stop-after"
-                className="autoSelect"
-                value={autoStopAfterHits}
-                onChange={(event) => setAutoStopAfterHits(Number(event.target.value))}
-                disabled={autoPlayActive || isBusy}
-              >
-                {Array.from({ length: maxRounds }, (_, index) => index + 1).map((count) => (
-                  <option key={count} value={count}>{count} {count === 1 ? 'hit' : 'hits'}</option>
-                ))}
-              </select>
-              <label className="fieldLabel" htmlFor="auto-round-count">Games per run</label>
-              <select
-                id="auto-round-count"
-                className="autoSelect"
-                value={autoRoundsPerRun}
-                onChange={(event) => setAutoRoundsPerRun(Number(event.target.value))}
-                disabled={autoPlayActive || isBusy}
-              >
-                {[1, 5, 10, 25, 50, 100].map((count) => (
-                  <option key={count} value={count}>{count} {count === 1 ? 'game' : 'games'}</option>
-                ))}
-              </select>
-            </div>
-          ) : null}
 
           <div className="field">
             <div className="fieldLabel">Wallet Balance</div>
@@ -1680,32 +1600,6 @@ function App() {
             </div>
           ) : null}
 
-          <button
-            type="button"
-            className={`primary ${showCashoutAction ? 'primaryCashout' : ''}`}
-            onClick={handlePrimaryAction}
-            disabled={primaryDisabled}
-          >
-            {primaryActionLabel}
-          </button>
-
-          {controlMode === 'auto' && autoPlayActive ? (
-            <button
-              type="button"
-              className="button secondary autoStopButton"
-              onClick={() => {
-                setAutoPlayRunning(false)
-                setAutoRoundsRemaining(0)
-                if (autoNextRoundTimeoutRef.current !== null) {
-                  window.clearTimeout(autoNextRoundTimeoutRef.current)
-                  autoNextRoundTimeoutRef.current = null
-                }
-              }}
-            >
-              Stop Auto
-            </button>
-          ) : null}
-
           {flashMessage ? <div className="panelNote">{flashMessage}</div> : <div className="panelNote muted">Ready.</div>}
         </aside>
 
@@ -1727,6 +1621,12 @@ function App() {
                 <div className="holesRow holesRowMiddle">{MIDDLE_ROW_HOLES.map(renderHole)}</div>
                 <div className="holesRow holesRowBottom">{BOTTOM_ROW_HOLES.map(renderHole)}</div>
               </div>
+              {winResult ? (
+                <div className="winResult" role="status" aria-live="polite">
+                  <strong>{formatMultiplier(winResult.multiplier)}</strong>
+                  <span>{formatSats(winResult.payout)} sats</span>
+                </div>
+              ) : null}
             </div>
           </div>
         </section>
@@ -1745,6 +1645,12 @@ function App() {
             <div className="muted">Completed games and wallet activity for this account.</div>
 
             <div style={{ marginTop: 12, maxHeight: 420, overflow: 'auto' }}>
+              {!historyLoaded ? <div className="muted">Loading history…</div> : null}
+              {historyLoadError ? (
+                <div className="historyError" role="alert">
+                  Couldn’t load history. {historyLoadError}
+                </div>
+              ) : null}
               {roundHistory.length > 0 ? (
                 <section className="historySection">
                   <div className="historySectionTitle">Games</div>

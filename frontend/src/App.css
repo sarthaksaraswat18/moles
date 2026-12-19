@@ -25,6 +25,7 @@
   border: 1px solid var(--border);
   box-shadow: var(--shadow2);
   backdrop-filter: blur(8px);
+  animation: surface-enter 360ms cubic-bezier(0.2, 0.75, 0.3, 1) both;
 }
 
 .logoWrap {
@@ -78,6 +79,37 @@
   border-color: rgba(59, 130, 246, 0.22);
 }
 
+.soundToggle {
+  width: 34px;
+  height: 34px;
+  min-height: 34px;
+  display: grid;
+  flex: 0 0 34px;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.92);
+  color: var(--muted);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
+  transition: color 140ms ease, background 140ms ease, border-color 140ms ease, transform 140ms ease;
+}
+
+.soundToggle[aria-pressed='true'] {
+  border-color: rgba(22, 163, 74, 0.3);
+  background: rgba(34, 197, 94, 0.1);
+  color: #166534;
+}
+
+.soundToggle:focus-visible {
+  outline: 3px solid rgba(34, 197, 94, 0.3);
+  outline-offset: 2px;
+}
+
 .layout {
   display: grid;
   grid-template-columns: 300px 1fr;
@@ -97,6 +129,7 @@
   box-shadow: var(--shadow);
   min-height: 0;
   overflow: auto;
+  animation: surface-enter 420ms cubic-bezier(0.2, 0.75, 0.3, 1) 60ms both;
 }
 
 .stage {
@@ -116,37 +149,6 @@
   display: inline-flex;
 }
 
-.modeTabs {
-  display: inline-flex;
-  gap: 6px;
-  margin-left: auto;
-}
-
-.modeTab {
-  min-height: 30px;
-  padding: 0 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: rgba(15, 23, 42, 0.03);
-  color: var(--muted);
-  font-size: 11px;
-  font-weight: 800;
-  cursor: pointer;
-}
-
-.modeTabActive {
-  background: #ffffff;
-  color: var(--text);
-  box-shadow: var(--shadow2);
-}
-
-.panelHeaderRow {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
 .field {
   margin-top: 10px;
 }
@@ -156,34 +158,6 @@
   font-weight: 800;
   color: #0b1220;
   margin-bottom: 6px;
-}
-
-.autoControls {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  align-items: center;
-  gap: 8px;
-}
-
-.autoControls .fieldLabel {
-  margin-bottom: 0;
-}
-
-.autoSelect {
-  width: 100%;
-  min-height: 34px;
-  padding: 5px 8px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: #ffffff;
-  color: var(--text);
-  font: inherit;
-  font-size: 12px;
-}
-
-.autoStopButton {
-  width: 100%;
-  margin-top: 8px;
 }
 
 .walletBalance {
@@ -203,9 +177,15 @@
 .button,
 .primary,
 .secondaryAction,
-.betPill,
-.modeTab {
+.betPill {
   font: inherit;
+}
+
+.button,
+.secondaryAction,
+.betPill {
+  transition: filter 140ms ease, transform 140ms ease, background-color 140ms ease,
+    border-color 140ms ease, box-shadow 140ms ease;
 }
 
 .button {
@@ -249,9 +229,9 @@
 .button:hover:not(:disabled),
 .primary:hover:not(:disabled),
 .secondaryAction:hover:not(:disabled),
-.betPill:hover:not(:disabled),
-.modeTab:hover:not(:disabled) {
+.betPill:hover:not(:disabled) {
   filter: brightness(1.05);
+  transform: translateY(-1px);
 }
 
 .button:disabled,
@@ -262,6 +242,10 @@
   cursor: not-allowed;
 }
 
+.button:active:not(:disabled),
+.primary:active:not(:disabled),
+.secondaryAction:active:not(:disabled),
+.betPill:active:not(:disabled),
 .betGrid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -285,6 +269,7 @@
   border-color: rgba(22, 163, 74, 0.35);
   background: rgba(34, 197, 94, 0.12);
   color: #166534;
+  box-shadow: inset 0 0 0 1px rgba(22, 163, 74, 0.08);
 }
 
 .moleSelectWrap {
@@ -342,6 +327,13 @@
   font-size: 13px;
   font-weight: 800;
   cursor: pointer;
+  transition: filter 140ms ease, transform 140ms ease, box-shadow 140ms ease, background 180ms ease;
+}
+
+.primaryTop {
+  margin: 8px 0 2px;
+  min-height: 46px;
+  font-size: 15px;
 }
 
 .primaryCashout {
@@ -399,6 +391,7 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
+  animation: surface-enter 460ms cubic-bezier(0.2, 0.75, 0.3, 1) 100ms both;
 }
 
 .stageTop {
@@ -430,6 +423,47 @@
     linear-gradient(180deg, #f8fbff 0%, #edf2f9 100%);
   overflow: hidden;
   padding: 28px 18px;
+}
+
+.winResult {
+  position: absolute;
+  z-index: 20;
+  top: 50%;
+  left: 50%;
+  display: grid;
+  min-width: 156px;
+  padding: 14px 22px;
+  place-items: center;
+  border: 1px solid rgba(22, 101, 52, 0.24);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.2);
+  color: #14532d;
+  transform: translate(-50%, -50%);
+  animation: win-result-enter 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.winResult strong {
+  font-size: 25px;
+  line-height: 1.15;
+}
+
+.winResult span {
+  margin-top: 4px;
+  color: #334155;
+  font-size: 14px;
+  font-weight: 750;
+}
+
+.historyError {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(185, 28, 28, 0.2);
+  border-radius: 8px;
+  background: #fef2f2;
+  color: #991b1b;
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .boardLight,
@@ -493,7 +527,7 @@
   touch-action: manipulation;
   transform-origin: 50% 72%;
   isolation: isolate;
-  transition: transform 0.18s ease;
+  transition: transform 0.18s ease, filter 0.18s ease;
 }
 
 .hole:disabled {
@@ -1242,6 +1276,16 @@
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
+@keyframes surface-enter {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes win-result-enter {
+  from { opacity: 0; transform: translate(-50%, -46%) scale(0.94); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+
 @keyframes payment-confirmed {
   0% { opacity: 0.7; transform: scale(0.96); }
   70% { transform: scale(1.015); }
@@ -1277,6 +1321,7 @@
 
   .stage {
     min-height: 0;
+    order: 1;
   }
 
   .stageCard {
@@ -1292,6 +1337,7 @@
   }
 
   .panel {
+    order: 2;
     position: sticky;
     bottom: 0;
     z-index: 20;
@@ -1343,6 +1389,14 @@
   .topbar {
     padding: 8px 10px;
     border-radius: 12px;
+  }
+
+  .soundToggle {
+    width: 32px;
+    height: 32px;
+    min-height: 32px;
+    flex-basis: 32px;
+    font-size: 15px;
   }
 
   .logo {

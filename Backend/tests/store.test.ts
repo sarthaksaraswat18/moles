@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
@@ -128,4 +128,74 @@ test('round payout and completion persist together and cannot be credited twice'
   assert.equal(repeatedSettlement.wallet.balance, 140)
   assert.equal(store.listHistory(accountId).length, 1)
   assert.equal(store.listTransactions(accountId).filter((entry) => entry.kind === 'cashout').length, 1)
+})
+
+test('insufficient balance rejects bet placement without changing the wallet', () => {
+  const accountId = 'insufficient-test-account'
+  store.updateWalletBalance(accountId, 10)
+
+  const round = makeRound(accountId, 'insufficient-round')
+  round.betAmount = 20
+  const result = store.placeBet(round)
+
+  assert.equal(result.ok, false)
+  if (result.ok) return
+  assert.equal(result.reason, 'insufficient-balance')
+  assert.equal(result.wallet.balance, 10)
+  assert.equal(store.getLatestActiveRound(accountId), null)
+})
+
+test('duplicate top-up invoice is credited once', () => {
+  const accountId = 'duplicate-topup-test-account'
+  const invoiceId = 'duplicate-invoice-test'
+
+  const first = store.creditProcessedTopUp({ invoiceId, accountId, amountSats: 300 })
+  const repeated = store.creditProcessedTopUp({ invoiceId, accountId, amountSats: 300 })
+
+  assert.equal(first.credited, true)
+  assert.equal(first.wallet.balance, 300)
+  assert.equal(repeated.credited, false)
+  assert.equal(repeated.wallet.balance, 300)
+})
+
+test('lost round state, history, and transaction persist together', () => {
+  const accountId = 'loss-test-account'
+  store.updateWalletBalance(accountId, 100)
+  const round = makeRound(accountId, 'loss-round-test')
+  const placement = store.placeBet(round)
+  assert.equal(placement.ok, true)
+
+  const settlement = store.settleRoundLoss(round, 2)
+
+  assert.equal(settlement.settled, true)
+  assert.equal(settlement.round.stage, 'lost')
+  assert.equal(store.getRound(round.id)?.stage, 'lost')
+  assert.equal(store.listHistory(accountId).length, 1)
+  assert.equal(store.listHistory(accountId)[0]?.result, 'loss')
+  assert.equal(store.listTransactions(accountId).filter((entry) => entry.kind === 'round_lost').length, 1)
+})
+
+test('ledger snapshot contains wallets and can be used for migration', () => {
+  const accountId = 'snapshot-test-account'
+  store.updateWalletBalance(accountId, 750)
+  const snapshotPath = join(testDirectory, 'backup', 'ledger-latest.json')
+
+  const exportedPath = store.exportLedgerSnapshot(snapshotPath)
+  const snapshot = JSON.parse(readFileSync(exportedPath, 'utf8')) as {
+    wallets?: Record<string, { balance: number }>
+  }
+
+  assert.equal(snapshot.wallets?.[accountId]?.balance, 750)
+})
+
+test('history lookup is scoped by account ID rather than player ID', () => {
+  const accountId = 'history-account-test'
+  const round = makeRound(accountId, 'history-round-test')
+  round.playerId = 'separate-player-id'
+
+  store.appendHistory(round, 'loss', 0, 0)
+
+  const history = store.listHistory(accountId)
+  assert.equal(history.length, 1)
+  assert.equal(history[0]?.roundId, round.id)
 })
