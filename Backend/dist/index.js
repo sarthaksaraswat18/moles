@@ -77,6 +77,14 @@ app.use((0, express_rate_limit_1.default)({
     legacyHeaders: false,
     message: { error: 'Too many requests. Please try again shortly.' },
 }));
+const adminLoginRateLimit = (0, express_rate_limit_1.default)({
+    windowMs: 15 * 60 * 1000,
+    limit: 5,
+    skipSuccessfulRequests: true,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: 'Too many admin login attempts. Try again later.' },
+});
 function getRequestLightningAddress(request) {
     return getOptionalLightningAddress(request.get('x-speed-lightning-address') ??
         request.body?.lightningAddress ??
@@ -156,7 +164,7 @@ function adminSessionSignature(expiresAt, secret) {
 }
 function isAuthorizedAuditAdmin(request) {
     const expected = process.env.AUDIT_ADMIN_TOKEN?.trim();
-    if (!expected)
+    if (!expected || expected.length < 32)
         return false;
     const authorization = request.get('authorization') ?? '';
     const bearer = authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
@@ -170,6 +178,9 @@ function isAuthorizedAuditAdmin(request) {
         return false;
     }
     return safeSecretEquals(adminSessionSignature(expiresAt, expected), signature);
+}
+function isValidSpeedWebhookSecret(provided) {
+    return Boolean(speedWebhookSecret && provided && safeSecretEquals(speedWebhookSecret, provided));
 }
 function getAccountId(value) {
     if (typeof value !== 'string' || value.trim().length === 0) {
@@ -462,7 +473,7 @@ app.get('/api/wallet/verify/:invoiceId', async (request, response) => {
     }
 });
 app.post('/api/webhooks/speed/payments', async (request, response) => {
-    if (!speedWebhookSecret || request.get('x-speed-webhook-secret') !== speedWebhookSecret) {
+    if (!isValidSpeedWebhookSecret(request.get('x-speed-webhook-secret'))) {
         response.status(401).json(badRequest('Webhook authentication failed.'));
         return;
     }
@@ -733,9 +744,9 @@ app.get('/api/game/history', (request, response) => {
         transactions: (0, store_1.listTransactions)(accountId),
     });
 });
-app.post('/api/admin/session', (request, response) => {
+app.post('/api/admin/session', adminLoginRateLimit, (request, response) => {
     const expected = process.env.AUDIT_ADMIN_TOKEN?.trim();
-    if (!expected) {
+    if (!expected || expected.length < 32) {
         response.status(503).json(badRequest('Audit admin access is not configured.'));
         return;
     }
@@ -761,7 +772,7 @@ app.post('/api/admin/logout', (_request, response) => {
     response.json({ authenticated: false });
 });
 app.get('/api/admin/audit', (request, response) => {
-    if (!process.env.AUDIT_ADMIN_TOKEN?.trim()) {
+    if ((process.env.AUDIT_ADMIN_TOKEN?.trim().length ?? 0) < 32) {
         response.status(503).json(badRequest('Audit admin access is not configured.'));
         return;
     }
@@ -787,7 +798,7 @@ app.get('/api/admin/audit', (request, response) => {
     });
 });
 app.get('/api/admin/audit/:accountId', (request, response) => {
-    if (!process.env.AUDIT_ADMIN_TOKEN?.trim()) {
+    if ((process.env.AUDIT_ADMIN_TOKEN?.trim().length ?? 0) < 32) {
         response.status(503).json(badRequest('Audit admin access is not configured.'));
         return;
     }

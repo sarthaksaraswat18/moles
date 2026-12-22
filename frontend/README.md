@@ -24,6 +24,7 @@ If no `acct` is present, the UI falls back to a local dev account in browser sto
 Create `.env` from `.env.example`.
 
 - `VITE_API_BASE_URL` should point at the backend API
+- `VITE_SPEED_TRUSTED_HOSTS` optionally adds exact Speed parent hostnames whose postMessage events can supply the Lightning address. Defaults allow `speed.app` and `tryspeed.com` domains.
 
 Default local value:
 

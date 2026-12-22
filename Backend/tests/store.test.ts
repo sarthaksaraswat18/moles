@@ -215,7 +215,7 @@ test('account audit report includes provider evidence, transactions, and rounds'
   assert.equal(report.wallet.balance, 80)
   assert.equal(report.rounds[0]?.id, round.id)
   assert.equal(report.transactions.some((entry) => entry.kind === 'bet_placed'), true)
-  assert.equal(report.auditEvents[0]?.eventType, 'withdrawal.failed')
+  assert.equal(report.auditEvents.some((event) => event.eventType === 'withdrawal.failed'), true)
 })
 
 test('history lookup is scoped by account ID rather than player ID', () => {
@@ -228,4 +228,19 @@ test('history lookup is scoped by account ID rather than player ID', () => {
   const history = store.listHistory(accountId)
   assert.equal(history.length, 1)
   assert.equal(history[0]?.roundId, round.id)
+})
+
+test('wallet context cannot replace an existing Lightning-address binding', () => {
+  const accountId = 'immutable-address-test-account'
+  store.getOrCreateWallet(accountId, 'owner@speed.app')
+
+  assert.throws(() => store.syncWalletContext({
+    accountId,
+    lightningAddress: 'attacker@example.com',
+    lang: null,
+    balanceBtc: null,
+    balanceUsdt: null,
+  }), /bound to a different lightning address/i)
+
+  assert.equal(store.getOrCreateWallet(accountId).lightningAddress, 'owner@speed.app')
 })

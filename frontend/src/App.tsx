@@ -3,11 +3,9 @@ import QRCode from 'qrcode'
 import './App.css'
 import {
   formatDisplayLightningAddress,
-  getStoredLightningAddress,
   openPaymentUrlSafely,
   preopenPaymentWindow,
   readLightningAddressFromLocation,
-  setStoredLightningAddress,
   setupLightningAddressFetcher,
   shouldForceLockLightningAddress,
 } from './walletBridge'
@@ -690,17 +688,12 @@ function App() {
   const [betAmount, setBetAmount] = useState(DEFAULT_BET)
   const [moleCount, setMoleCount] = useState(DEFAULT_MOLES)
   const [withdrawAmount, setWithdrawAmount] = useState('')
-  const [lightningAddress, setLightningAddress] = useState(() => {
-    const fromBootstrap = bootstrapContext.lightningAddress ?? ''
-    const fromStorage = getStoredLightningAddress()
-    const fromLocation = readLightningAddressFromLocation()
-    return fromBootstrap || fromLocation || fromStorage || ''
-  })
+  const [lightningAddress, setLightningAddress] = useState(bootstrapContext.lightningAddress ?? '')
   const [lightningAddressLocked, setLightningAddressLocked] = useState(
     () =>
       bootstrapContext.source === 'speed-wallet' ||
       shouldForceLockLightningAddress() ||
-      Boolean(readLightningAddressFromLocation() || bootstrapContext.lightningAddress),
+      Boolean(bootstrapContext.lightningAddress),
   )
   const [wallet, setWallet] = useState<PlayerWallet | null>(() => createFallbackWallet(bootstrapContext))
   const [walletLoaded, setWalletLoaded] = useState(false)
@@ -994,7 +987,7 @@ function App() {
   useEffect(() => {
     return setupLightningAddressFetcher({
       onAddress: (address) => {
-        setLightningAddress(address)
+        setLightningAddress((currentAddress) => currentAddress || address)
       },
       onLock: () => {
         setLightningAddressLocked(true)
@@ -1007,14 +1000,6 @@ function App() {
       setLightningAddressLocked(true)
     }
   }, [bootstrapContext.source])
-
-  useEffect(() => {
-    if (!lightningAddress.trim()) {
-      return
-    }
-
-    setStoredLightningAddress(lightningAddress)
-  }, [lightningAddress])
 
   useEffect(() => {
     if (!getOptionalString(lightningAddress)) {
@@ -1491,7 +1476,7 @@ function App() {
           <div className="logoSub">
             {lightningAddressLocked
               ? displayLightningAddress.trim() || 'Fetching Speed lightning address...'
-              : displayLightningAddress.trim() || 'Set lightning address in Add Cash'}
+              : displayLightningAddress.trim() || 'Waiting for Speed Wallet context...'}
           </div>
         </div>
         <button
@@ -1907,17 +1892,10 @@ function App() {
 
             <div className="field">
               <div className="fieldLabel">Lightning Address</div>
-              <input
-                className="input"
-                type="text"
-                value={lightningAddress}
-                onChange={(event) => setLightningAddress(event.target.value)}
-                placeholder="example@speed.app"
-                disabled={isWithdrawing}
-              />
-              {displayLightningAddress.trim() ? (
-                <div className="muted">Detected: {displayLightningAddress}</div>
-              ) : null}
+              <div className="input" aria-live="polite">
+                {displayLightningAddress.trim() || 'Waiting for Speed Wallet context…'}
+              </div>
+              <div className="muted">Provided by Speed Wallet; it cannot be edited here.</div>
             </div>
           </div>
         </div>

@@ -1,4 +1,3 @@
-export const MOLES_LIGHTNING_ADDRESS_STORAGE_KEY = 'molesLightningAddress'
 export const MOLES_LN_ADDRESS_REQUEST_TYPE = 'moles_request_ln_address'
 export const BTC_SLIDES_LN_ADDRESS_REQUEST_TYPE = 'btc_slides_request_ln_address'
 
@@ -6,28 +5,26 @@ export function normalizeLightningAddress(input: string): string {
   return String(input || '').trim().toLowerCase()
 }
 
-export function getStoredLightningAddress(): string {
-  try {
-    return normalizeLightningAddress(window.localStorage.getItem(MOLES_LIGHTNING_ADDRESS_STORAGE_KEY) || '')
-  } catch {
-    return ''
-  }
-}
-
-export function setStoredLightningAddress(address: string): void {
-  try {
-    const normalized = normalizeLightningAddress(address)
-    if (normalized) {
-      window.localStorage.setItem(MOLES_LIGHTNING_ADDRESS_STORAGE_KEY, normalized)
-    }
-  } catch {
-    // Ignore storage restrictions.
-  }
-}
-
 export function isTrustedSpeedOrigin(origin: string): boolean {
-  const value = String(origin || '').toLowerCase()
-  return !value || value.includes('tryspeed.com') || value.includes('speed')
+  if (!origin || origin === 'null') return false
+
+  let hostname: string
+  try {
+    hostname = new URL(origin).hostname.toLowerCase()
+  } catch {
+    return false
+  }
+
+  const trustedHosts = [
+    'speed.app',
+    'tryspeed.com',
+    ...(import.meta.env.VITE_SPEED_TRUSTED_HOSTS ?? '')
+      .split(',')
+      .map((host: string) => host.trim().toLowerCase())
+      .filter(Boolean),
+  ]
+
+  return trustedHosts.some((host) => hostname === host || hostname.endsWith(`.${host}`))
 }
 
 export function shouldForceLockLightningAddress(): boolean {

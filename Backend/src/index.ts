@@ -122,6 +122,15 @@ app.use(
   }),
 )
 
+const adminLoginRateLimit = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  skipSuccessfulRequests: true,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { error: 'Too many admin login attempts. Try again later.' },
+})
+
 function getRequestLightningAddress(request: express.Request): string | null {
   return getOptionalLightningAddress(
     request.get('x-speed-lightning-address') ??
@@ -218,7 +227,7 @@ function adminSessionSignature(expiresAt: string, secret: string): string {
 
 function isAuthorizedAuditAdmin(request: express.Request): boolean {
   const expected = process.env.AUDIT_ADMIN_TOKEN?.trim()
-  if (!expected) return false
+  if (!expected || expected.length < 32) return false
 
   const authorization = request.get('authorization') ?? ''
   const bearer = authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : ''
@@ -233,6 +242,10 @@ function isAuthorizedAuditAdmin(request: express.Request): boolean {
   }
 
   return safeSecretEquals(adminSessionSignature(expiresAt, expected), signature)
+}
+
+function isValidSpeedWebhookSecret(provided: string | undefined): boolean {
+  return Boolean(speedWebhookSecret && provided && safeSecretEquals(speedWebhookSecret, provided))
 }
 
 function getAccountId(value: unknown): string | null {
@@ -581,7 +594,7 @@ app.get('/api/wallet/verify/:invoiceId', async (request, response) => {
 })
 
 app.post('/api/webhooks/speed/payments', async (request, response) => {
-  if (!speedWebhookSecret || request.get('x-speed-webhook-secret') !== speedWebhookSecret) {
+  if (!isValidSpeedWebhookSecret(request.get('x-speed-webhook-secret'))) {
     response.status(401).json(badRequest('Webhook authentication failed.'))
     return
   }
@@ -914,9 +927,9 @@ app.get('/api/game/history', (request, response) => {
   })
 })
 
-app.post('/api/admin/session', (request, response) => {
+app.post('/api/admin/session', adminLoginRateLimit, (request, response) => {
   const expected = process.env.AUDIT_ADMIN_TOKEN?.trim()
-  if (!expected) {
+  if (!expected || expected.length < 32) {
     response.status(503).json(badRequest('Audit admin access is not configured.'))
     return
   }
@@ -953,7 +966,7 @@ app.post('/api/admin/logout', (_request, response) => {
 })
 
 app.get('/api/admin/audit', (request, response) => {
-  if (!process.env.AUDIT_ADMIN_TOKEN?.trim()) {
+  if ((process.env.AUDIT_ADMIN_TOKEN?.trim().length ?? 0) < 32) {
     response.status(503).json(badRequest('Audit admin access is not configured.'))
     return
   }
@@ -984,7 +997,7 @@ app.get('/api/admin/audit', (request, response) => {
 })
 
 app.get('/api/admin/audit/:accountId', (request, response) => {
-  if (!process.env.AUDIT_ADMIN_TOKEN?.trim()) {
+  if ((process.env.AUDIT_ADMIN_TOKEN?.trim().length ?? 0) < 32) {
     response.status(503).json(badRequest('Audit admin access is not configured.'))
     return
   }

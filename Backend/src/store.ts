@@ -172,7 +172,10 @@ function ensureWallet(accountId: string, lightningAddress?: string | null): Play
   const existingRow = getWalletRow(accountId)
   if (existingRow) {
     const wallet = toWallet(existingRow)
-    if (normalized && wallet.lightningAddress !== normalized) {
+    if (normalized && wallet.lightningAddress && wallet.lightningAddress !== normalized) {
+      throw new Error('This wallet is bound to a different lightning address.')
+    }
+    if (normalized && !wallet.lightningAddress) {
       const updatedAt = new Date().toISOString()
       database.prepare('UPDATE wallets SET lightning_address = ?, updated_at = ? WHERE account_id = ?')
         .run(normalized, updatedAt, accountId)
@@ -350,8 +353,9 @@ export function closeStore(): void {
 
 export function syncWalletContext(context: SpeedContext): PlayerWallet {
   const wallet = ensureWallet(context.accountId, context.lightningAddress)
-  database.prepare(`UPDATE wallets SET lightning_address = ?, last_known_speed_balance_sats = ?, updated_at = ? WHERE account_id = ?`)
-    .run(normalizeLightningAddress(context.lightningAddress), context.balanceBtc ?? wallet.lastKnownSpeedBalanceSats, new Date().toISOString(), context.accountId)
+  database.prepare(`UPDATE wallets SET last_known_speed_balance_sats = ?, updated_at = ? WHERE account_id = ?`)
+    .run(context.balanceBtc ?? wallet.lastKnownSpeedBalanceSats, new Date().toISOString(), context.accountId)
+  scheduleLedgerMirrorPush()
   return ensureWallet(context.accountId)
 }
 
