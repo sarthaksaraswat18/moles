@@ -20,6 +20,7 @@
     "node": ">=22.5.0"
   },
   "dependencies": {
+    "@tursodatabase/sync": "^0.8.4",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",

@@ -22,13 +22,17 @@ Copy `.env.example` to `.env` and add your `Speed` secret API key.
 
 ### Render persistence
 
-Render's application filesystem is ephemeral unless a persistent disk is attached. For a web service using this SQLite ledger:
+Free Render services have an ephemeral filesystem. For hosted persistence at no extra cost, create a Turso database and set `TURSO_DATABASE_URL` plus `TURSO_AUTH_TOKEN` on the Render service. The backend will synchronize a local SQLite mirror to Turso and restore it on startup.
 
-1. Attach a persistent disk to the backend service with mount path `/var/data`.
-2. Set `LEDGER_DB_PATH` to `/var/data/ledger.db` in the service's environment.
+Without Turso credentials or a paid disk, the backend uses `/tmp/moles-data/ledger.db`, where balances and history can be lost after redeploys or restarts.
+
+For paid persistence:
+
+1. Attach a Render persistent disk with mount path `/var/data`.
+2. Set `LEDGER_DB_PATH=/var/data/ledger.db`.
 3. Keep the service at one instance; Render disks are not shared across instances.
 
-The backend refuses to start on Render if `LEDGER_DB_PATH` is missing or outside `/var/data`, avoiding a silent fallback to a disposable database. Existing balances can only survive deploys if the database file is on the persistent disk; this change cannot recover balances already lost from an ephemeral filesystem.
+Do not set `LEDGER_DB_PATH=/var/data/ledger.db` on the free tier unless `/var/data` is mounted.
 
 The backend creates a JSON ledger snapshot at startup and daily at 03:00. The snapshot contains wallets, active rounds, history, transactions, and processed invoices. Use it for migration/recovery before switching to a fresh SQLite database, and keep Render disk snapshots enabled as the primary database backup.
 

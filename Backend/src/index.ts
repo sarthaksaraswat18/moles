@@ -39,6 +39,7 @@ import {
   updateTransactionStatus,
   updateWalletBalance,
 } from './store'
+import { initializeLedgerMirror } from './store-mirror'
 import { DepositRequest, GameRound, SpeedContext, SpeedWebhookPayload } from './types'
 
 dotenv.config()
@@ -286,7 +287,9 @@ app.get('/api/health', (_request, response) => {
     ok: true,
     service: 'moles-backend',
     paymentsRail: 'speed-wallet',
-    persistentLedger: process.env.RENDER !== 'true' || Boolean(process.env.LEDGER_DB_PATH),
+    persistentLedger: Boolean(process.env.TURSO_DATABASE_URL && process.env.TURSO_AUTH_TOKEN)
+      || (process.env.RENDER !== 'true')
+      || Boolean(process.env.LEDGER_DB_PATH && !process.env.LEDGER_DB_PATH.startsWith('/tmp/')),
     time: new Date().toISOString(),
   })
 })
@@ -976,6 +979,16 @@ if (ledgerBackupPath) {
   cron.schedule('0 3 * * *', createLedgerBackup)
 }
 
-app.listen(port, () => {
-  console.log(`Moles backend running on http://localhost:${port}`)
+async function startServer(): Promise<void> {
+  const mirrorMode = await initializeLedgerMirror()
+  console.log(`Ledger mode: ${mirrorMode}`)
+
+  app.listen(port, () => {
+    console.log(`Moles backend running on http://localhost:${port}`)
+  })
+}
+
+startServer().catch((error) => {
+  console.error('Failed to initialize ledger mirror:', error)
+  process.exit(1)
 })

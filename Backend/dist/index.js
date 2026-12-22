@@ -12,6 +12,7 @@ const helmet_1 = __importDefault(require("helmet"));
 const game_1 = require("./game");
 const speed_1 = require("./speed");
 const store_1 = require("./store");
+const store_mirror_1 = require("./store-mirror");
 dotenv_1.default.config();
 const app = (0, express_1.default)();
 app.set('trust proxy', 1);
@@ -210,7 +211,9 @@ app.get('/api/health', (_request, response) => {
         ok: true,
         service: 'moles-backend',
         paymentsRail: 'speed-wallet',
-        persistentLedger: process.env.RENDER !== 'true' || Boolean(process.env.LEDGER_DB_PATH),
+        persistentLedger: Boolean(process.env.TURSO_DATABASE_URL && process.env.TURSO_AUTH_TOKEN)
+            || (process.env.RENDER !== 'true')
+            || Boolean(process.env.LEDGER_DB_PATH && !process.env.LEDGER_DB_PATH.startsWith('/tmp/')),
         time: new Date().toISOString(),
     });
 });
@@ -781,6 +784,14 @@ createLedgerBackup();
 if (ledgerBackupPath) {
     node_cron_1.default.schedule('0 3 * * *', createLedgerBackup);
 }
-app.listen(port, () => {
-    console.log(`Moles backend running on http://localhost:${port}`);
+async function startServer() {
+    const mirrorMode = await (0, store_mirror_1.initializeLedgerMirror)();
+    console.log(`Ledger mode: ${mirrorMode}`);
+    app.listen(port, () => {
+        console.log(`Moles backend running on http://localhost:${port}`);
+    });
+}
+startServer().catch((error) => {
+    console.error('Failed to initialize ledger mirror:', error);
+    process.exit(1);
 });

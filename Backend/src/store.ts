@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
-import { dirname, isAbsolute, relative, resolve } from 'path'
+import { dirname, resolve } from 'path'
 import { randomUUID } from 'crypto'
 import { DatabaseSync } from 'node:sqlite'
 
@@ -27,23 +27,27 @@ export type PlaceBetResult =
   | { ok: true; round: GameRound; wallet: PlayerWallet }
   | { ok: false; reason: 'active-round' | 'insufficient-balance'; wallet: PlayerWallet }
 
+let ledgerMirrorPush: (() => Promise<void>) | null = null
+
+export function setLedgerMirrorPush(push: (() => Promise<void>) | null): void {
+  ledgerMirrorPush = push
+}
+
+export function scheduleLedgerMirrorPush(): void {
+  if (!ledgerMirrorPush) return
+  void ledgerMirrorPush().catch((error) => {
+    console.warn('Ledger mirror sync failed:', error instanceof Error ? error.message : error)
+  })
+}
+
 const configuredDatabasePath = process.env.LEDGER_DB_PATH?.trim()
 const isRender = process.env.RENDER === 'true'
 
-if (isRender && !configuredDatabasePath) {
-  throw new Error('Render requires LEDGER_DB_PATH=/var/data/ledger.db and a persistent disk mounted at /var/data.')
-}
-
 const databasePath = configuredDatabasePath
   ? resolve(configuredDatabasePath)
-  : resolve(__dirname, '..', 'data', 'ledger.db')
-
-if (isRender) {
-  const pathOnPersistentDisk = relative('/var/data', databasePath)
-  if (pathOnPersistentDisk.startsWith('..') || isAbsolute(pathOnPersistentDisk)) {
-    throw new Error('On Render, LEDGER_DB_PATH must be inside /var/data, the persistent disk mount.')
-  }
-}
+  : isRender
+    ? '/tmp/moles-data/ledger.db'
+    : resolve(__dirname, '..', 'data', 'ledger.db')
 
 const legacyLedgerPath = process.env.LEDGER_FILE_PATH?.trim()
   ? resolve(process.env.LEDGER_FILE_PATH)
@@ -213,6 +217,62 @@ function importLegacyLedgerIfNeeded(): void {
 
 importLegacyLedgerIfNeeded()
 
+export function restoreLedgerSnapshot(json: string): void {
+  let ledger: LegacyLedger
+  try {
+    ledger = parseJson<LegacyLedger>(json)
+  } catch (error) {
+    console.warn('Unable to restore Turso ledger snapshot:', error instanceof Error ? error.message : error)
+    return
+  }
+
+  database.exec('BEGIN IMMEDIATE')
+  try {
+    database.exec('DELETE FROM processed_invoices; DELETE FROM transactions; DELETE FROM history; DELETE FROM rounds; DELETE FROM wallets;')
+
+    for (const [accountId, wallet] of Object.entries(ledger.wallets ?? {})) {
+      database.prepare(`
+        INSERT INTO wallets (account_id, lightning_address, balance, hold_sats, pending_withdrawal_json, last_known_speed_balance_sats, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        accountId,
+        normalizeLightningAddress(wallet.lightningAddress),
+        Math.max(0, Math.floor(Number(wallet.balance) || 0)),
+        Math.max(0, Math.floor(Number(wallet.holdSats) || 0)),
+        wallet.pendingWithdrawal ? JSON.stringify(wallet.pendingWithdrawal) : null,
+        wallet.lastKnownSpeedBalanceSats,
+        wallet.createdAt,
+        wallet.updatedAt,
+      )
+    }
+
+    for (const round of Object.values(ledger.rounds ?? {})) {
+      database.prepare('INSERT INTO rounds (id, player_id, account_id, stage, created_at, updated_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(round.id, round.playerId, round.accountId, round.stage, round.createdAt, round.updatedAt, JSON.stringify(round))
+    }
+
+    for (const entry of ledger.history ?? []) {
+      database.prepare('INSERT INTO history (id, player_id, account_id, created_at, data_json) VALUES (?, ?, ?, ?, ?)')
+        .run(entry.id, entry.playerId, entry.accountId, entry.createdAt, JSON.stringify(entry))
+    }
+
+    for (const entry of ledger.transactions ?? []) {
+      database.prepare('INSERT INTO transactions (id, player_id, account_id, external_id, kind, status, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(entry.id, entry.playerId, entry.accountId, entry.externalId, entry.kind, entry.status, entry.createdAt, JSON.stringify(entry))
+    }
+
+    for (const [invoiceId, entry] of Object.entries(ledger.processedInvoices ?? {})) {
+      database.prepare('INSERT INTO processed_invoices (invoice_id, purpose, wallet_id, amount_sats, processed_at) VALUES (?, ?, ?, ?, ?)')
+        .run(invoiceId, entry.purpose, entry.walletId, entry.amountSats, entry.processedAt)
+    }
+
+    database.exec('COMMIT')
+  } catch (error) {
+    database.exec('ROLLBACK')
+    console.warn('Unable to apply Turso ledger snapshot:', error instanceof Error ? error.message : error)
+  }
+}
+
 export function getOrCreateWallet(accountId: string, lightningAddress?: string | null): PlayerWallet {
   return ensureWallet(accountId, lightningAddress)
 }
@@ -305,6 +365,7 @@ export function creditProcessedTopUp(params: { invoiceId: string; accountId: str
     database.prepare(`INSERT INTO processed_invoices (invoice_id, purpose, wallet_id, amount_sats, processed_at) VALUES (?, 'topup', ?, ?, ?)`)
       .run(params.invoiceId, params.accountId, Math.floor(params.amountSats), now)
     database.exec('COMMIT')
+    scheduleLedgerMirrorPush()
     return { credited: true, wallet: ensureWallet(params.accountId), balanceBefore, balanceAfter }
   } catch (error) {
     database.exec('ROLLBACK')
@@ -361,6 +422,7 @@ export function placeBet(round: GameRound): PlaceBetResult {
       lightningAddress: wallet.lightningAddress ?? null,
     })
     database.exec('COMMIT')
+    scheduleLedgerMirrorPush()
     return { ok: true, round, wallet: ensureWallet(round.accountId) }
   } catch (error) {
     database.exec('ROLLBACK')
@@ -392,6 +454,7 @@ export function rollbackFailedWithdrawal(accountId: string, amountSats: number, 
       .run('failed', JSON.stringify(transaction), transactionId)
 
     database.exec('COMMIT')
+    scheduleLedgerMirrorPush()
     return ensureWallet(accountId)
   } catch (error) {
     database.exec('ROLLBACK')
@@ -441,6 +504,7 @@ export function settleRoundLoss(round: GameRound, selectedHole: number): {
     })
 
     database.exec('COMMIT')
+    scheduleLedgerMirrorPush()
     return { settled: true, round: settledRound, wallet: ensureWallet(round.accountId) }
   } catch (error) {
     database.exec('ROLLBACK')
@@ -492,6 +556,7 @@ export function settleRoundPayout(round: GameRound, result: 'cashout' | 'max-win
     })
 
     database.exec('COMMIT')
+    scheduleLedgerMirrorPush()
     return { settled: true, round: settledRound, wallet: ensureWallet(round.accountId) }
   } catch (error) {
     database.exec('ROLLBACK')
