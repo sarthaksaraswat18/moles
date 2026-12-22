@@ -178,14 +178,44 @@ test('lost round state, history, and transaction persist together', () => {
 test('ledger snapshot contains wallets and can be used for migration', () => {
   const accountId = 'snapshot-test-account'
   store.updateWalletBalance(accountId, 750)
+  store.appendAuditEvent({
+    accountId,
+    eventType: 'deposit.webhook',
+    source: 'speed-webhook',
+    referenceId: 'snapshot-invoice',
+    details: { credited: true, amountSats: 750 },
+  })
   const snapshotPath = join(testDirectory, 'backup', 'ledger-latest.json')
 
   const exportedPath = store.exportLedgerSnapshot(snapshotPath)
   const snapshot = JSON.parse(readFileSync(exportedPath, 'utf8')) as {
     wallets?: Record<string, { balance: number }>
+    auditEvents?: Array<{ accountId: string; eventType: string }>
   }
 
   assert.equal(snapshot.wallets?.[accountId]?.balance, 750)
+  assert.equal(snapshot.auditEvents?.some((event) => event.accountId === accountId && event.eventType === 'deposit.webhook'), true)
+})
+
+test('account audit report includes provider evidence, transactions, and rounds', () => {
+  const accountId = 'account-audit-test'
+  const round = makeRound(accountId, 'account-audit-round')
+  store.updateWalletBalance(accountId, 100)
+  store.placeBet(round)
+  store.appendAuditEvent({
+    accountId,
+    eventType: 'withdrawal.failed',
+    source: 'speed-api',
+    referenceId: 'withdrawal-request-1',
+    details: { errorType: 'ProviderError' },
+  })
+
+  const report = store.getAccountAudit(accountId)
+
+  assert.equal(report.wallet.balance, 80)
+  assert.equal(report.rounds[0]?.id, round.id)
+  assert.equal(report.transactions.some((entry) => entry.kind === 'bet_placed'), true)
+  assert.equal(report.auditEvents[0]?.eventType, 'withdrawal.failed')
 })
 
 test('history lookup is scoped by account ID rather than player ID', () => {

@@ -55,10 +55,7 @@ async function initializeLedgerMirror() {
     (0, store_1.setLedgerMirrorPush)(() => {
         pushQueue = pushQueue
             .catch(() => undefined)
-            .then(pushLedgerSnapshot)
-            .catch((error) => {
-            console.warn('Unable to sync ledger snapshot to Turso:', error instanceof Error ? error.message : error);
-        });
+            .then(pushLedgerSnapshot);
         return pushQueue;
     });
     return 'turso';
@@ -66,6 +63,8 @@ async function initializeLedgerMirror() {
 async function closeLedgerMirror() {
     if (!mirrorDb)
         return;
+    await pushQueue;
+    await pushLedgerSnapshot();
     await mirrorDb.push();
     await mirrorDb.close();
     mirrorDb = null;

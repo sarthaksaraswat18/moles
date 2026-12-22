@@ -72,9 +72,6 @@ export async function initializeLedgerMirror(): Promise<'turso' | 'ephemeral'> {
     pushQueue = pushQueue
       .catch(() => undefined)
       .then(pushLedgerSnapshot)
-      .catch((error) => {
-        console.warn('Unable to sync ledger snapshot to Turso:', error instanceof Error ? error.message : error)
-      })
     return pushQueue
   })
 
@@ -83,6 +80,8 @@ export async function initializeLedgerMirror(): Promise<'turso' | 'ephemeral'> {
 
 export async function closeLedgerMirror(): Promise<void> {
   if (!mirrorDb) return
+  await pushQueue
+  await pushLedgerSnapshot()
   await mirrorDb.push()
   await mirrorDb.close()
   mirrorDb = null

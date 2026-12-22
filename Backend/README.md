@@ -49,10 +49,21 @@ For deposits to settle into the in-game balance, Speed must be able to reach you
 - `POST /api/game/reveal`
 - `POST /api/game/cashout`
 - `GET /api/game/history`
+- `GET /api/admin/audit/:accountId` (requires `AUDIT_ADMIN_TOKEN`)
 - `POST /api/wallet/withdraw`
 - `POST /api/payouts`
 
 The public game config deliberately returns multipliers but not server-side chance tables. History requires an account ID, and reveal/cashout requests require the account ID that owns the round.
+
+### Account audit reports
+
+Set a long, unique `AUDIT_ADMIN_TOKEN` in Render. The read-only endpoint returns the wallet, processed deposit invoices, wallet transactions, complete rounds including revealed picks, game history, and append-only audit events. It records deposit requests and verification/webhook outcomes, bet placements and picks, and withdrawal requests/provider results/failures.
+
+Call it from a trusted terminal only; do not put the admin token in frontend code or share it with players:
+
+```sh
+curl.exe -H "Authorization: Bearer $AUDIT_ADMIN_TOKEN" https://YOUR-BACKEND.onrender.com/api/admin/audit/ACCOUNT_ID
+```
 
 ## Speed Wallet Flow
 

@@ -9,6 +9,7 @@ const express_1 = __importDefault(require("express"));
 const node_cron_1 = __importDefault(require("node-cron"));
 const express_rate_limit_1 = __importDefault(require("express-rate-limit"));
 const helmet_1 = __importDefault(require("helmet"));
+const crypto_1 = require("crypto");
 const game_1 = require("./game");
 const speed_1 = require("./speed");
 const store_1 = require("./store");
@@ -60,7 +61,8 @@ app.use((0, cors_1.default)({
         callback(null, isAllowedOrigin(origin));
     },
     methods: ['GET', 'POST', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'X-Speed-Lightning-Address'],
+    allowedHeaders: ['Content-Type', 'X-Speed-Lightning-Address', 'Authorization'],
+    credentials: true,
 }));
 app.use('/api', (_request, response, next) => {
     response.set('Cache-Control', 'no-store');
@@ -83,7 +85,7 @@ function getRequestLightningAddress(request) {
         request.query.p_add);
 }
 app.use('/api', (request, response, next) => {
-    if (!isProduction || request.path === '/health' || request.path === '/game/config' || request.path === '/webhooks/speed/payments') {
+    if (!isProduction || request.path === '/health' || request.path === '/game/config' || request.path === '/webhooks/speed/payments' || request.path.startsWith('/admin/')) {
         next();
         return;
     }
@@ -141,6 +143,33 @@ function badRequest(message) {
     return {
         error: message,
     };
+}
+const ADMIN_SESSION_COOKIE = 'moles_admin';
+const ADMIN_SESSION_SECONDS = 8 * 60 * 60;
+function safeSecretEquals(expected, provided) {
+    const expectedBytes = Buffer.from(expected);
+    const providedBytes = Buffer.from(provided);
+    return expectedBytes.length === providedBytes.length && (0, crypto_1.timingSafeEqual)(expectedBytes, providedBytes);
+}
+function adminSessionSignature(expiresAt, secret) {
+    return (0, crypto_1.createHmac)('sha256', secret).update(expiresAt).digest('hex');
+}
+function isAuthorizedAuditAdmin(request) {
+    const expected = process.env.AUDIT_ADMIN_TOKEN?.trim();
+    if (!expected)
+        return false;
+    const authorization = request.get('authorization') ?? '';
+    const bearer = authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
+    if (bearer && safeSecretEquals(expected, bearer))
+        return true;
+    const cookie = (request.headers.cookie ?? '').split(';').map((part) => part.trim())
+        .find((part) => part.startsWith(`${ADMIN_SESSION_COOKIE}=`));
+    const sessionValue = cookie?.slice(ADMIN_SESSION_COOKIE.length + 1) ?? '';
+    const [expiresAt, signature] = sessionValue.split('.');
+    if (!expiresAt || !signature || !Number.isInteger(Number(expiresAt)) || Number(expiresAt) <= Math.floor(Date.now() / 1000)) {
+        return false;
+    }
+    return safeSecretEquals(adminSessionSignature(expiresAt, expected), signature);
 }
 function getAccountId(value) {
     if (typeof value !== 'string' || value.trim().length === 0) {
@@ -313,6 +342,14 @@ app.post('/api/wallet/deposit-request', async (request, response) => {
             balanceAfter: wallet.balance,
             lightningAddress: wallet.lightningAddress ?? lightningAddress,
         });
+        (0, store_1.appendAuditEvent)({
+            accountId,
+            eventType: 'deposit.requested',
+            source: 'api',
+            referenceId: payment.invoiceId,
+            details: { amountSats: payment.amountSats, expiresAt: payment.expiresAt ?? null },
+        });
+        await (0, store_1.flushLedgerMirror)();
         response.status(201).json({
             wallet,
             speedPayment: payment.raw,
@@ -345,6 +382,14 @@ app.get('/api/wallet/verify/:invoiceId', async (request, response) => {
     try {
         const { paid, status, details } = await (0, speed_1.verifyInvoicePaidWithSpeed)(invoiceId);
         if (!paid) {
+            (0, store_1.appendAuditEvent)({
+                accountId,
+                eventType: 'deposit.verification',
+                source: 'speed-api',
+                referenceId: invoiceId,
+                details: { paid: false, providerStatus: status ?? 'unknown' },
+            });
+            await (0, store_1.flushLedgerMirror)();
             response.json({
                 ok: true,
                 invoiceId,
@@ -395,6 +440,14 @@ app.get('/api/wallet/verify/:invoiceId', async (request, response) => {
                 lightningAddress: wallet.lightningAddress ?? null,
             });
         }
+        (0, store_1.appendAuditEvent)({
+            accountId,
+            eventType: 'deposit.verification',
+            source: 'speed-api',
+            referenceId: invoiceId,
+            details: { paid: true, providerStatus: status ?? 'paid', amountSats: paidAmount, credited },
+        });
+        await (0, store_1.flushLedgerMirror)();
         response.json({
             ok: true,
             invoiceId,
@@ -408,7 +461,7 @@ app.get('/api/wallet/verify/:invoiceId', async (request, response) => {
         response.status(502).json(badRequest(error instanceof Error ? error.message : 'Unable to verify Speed payment.'));
     }
 });
-app.post('/api/webhooks/speed/payments', (request, response) => {
+app.post('/api/webhooks/speed/payments', async (request, response) => {
     if (!speedWebhookSecret || request.get('x-speed-webhook-secret') !== speedWebhookSecret) {
         response.status(401).json(badRequest('Webhook authentication failed.'));
         return;
@@ -425,6 +478,16 @@ app.post('/api/webhooks/speed/payments', (request, response) => {
     }
     if (status.toLowerCase() !== 'paid') {
         (0, store_1.updateTransactionStatus)(paymentId, 'deposit_request', 'pending');
+        if (accountId) {
+            (0, store_1.appendAuditEvent)({
+                accountId,
+                eventType: 'deposit.webhook',
+                source: 'speed-webhook',
+                referenceId: paymentId,
+                details: { providerStatus: status, paidAmountSats: paidAmount, credited: false },
+            });
+        }
+        await (0, store_1.flushLedgerMirror)();
         response.json({ ok: true, ignored: true });
         return;
     }
@@ -441,7 +504,15 @@ app.post('/api/webhooks/speed/payments', (request, response) => {
         accountId,
         amountSats: paidAmount,
     });
+    (0, store_1.appendAuditEvent)({
+        accountId,
+        eventType: 'deposit.webhook',
+        source: 'speed-webhook',
+        referenceId: paymentId,
+        details: { providerStatus: status, paidAmountSats: paidAmount, credited },
+    });
     if (!credited) {
+        await (0, store_1.flushLedgerMirror)();
         response.json({ ok: true, duplicate: true, wallet: (0, store_1.getOrCreateWallet)(accountId) });
         return;
     }
@@ -463,12 +534,13 @@ app.post('/api/webhooks/speed/payments', (request, response) => {
         balanceAfter,
         lightningAddress: wallet.lightningAddress ?? null,
     });
+    await (0, store_1.flushLedgerMirror)();
     response.json({
         ok: true,
         wallet,
     });
 });
-app.post('/api/game/rounds', (request, response) => {
+app.post('/api/game/rounds', async (request, response) => {
     const { accountId: rawAccountId, betAmount, moleCount, lightningAddress } = request.body;
     const accountId = getAccountId(rawAccountId);
     if (!accountId) {
@@ -509,12 +581,13 @@ app.post('/api/game/rounds', (request, response) => {
         response.status(status).json(badRequest(message));
         return;
     }
+    await (0, store_1.flushLedgerMirror)();
     response.status(201).json({
         walletBalance: placement.wallet.balance,
         round: getPublicRoundState(placement.round),
     });
 });
-app.post('/api/game/reveal', (request, response) => {
+app.post('/api/game/reveal', async (request, response) => {
     const { accountId: rawAccountId, roundId, holeIndex } = request.body;
     const accountId = getAccountId(rawAccountId);
     if (!accountId) {
@@ -558,12 +631,27 @@ app.post('/api/game/reveal', (request, response) => {
         revealedHoles,
         hit,
     });
+    (0, store_1.appendAuditEvent)({
+        accountId,
+        eventType: 'round.pick',
+        source: 'game',
+        referenceId: round.id,
+        details: {
+            roundNumber: round.currentRound,
+            selectedHole: holeIndex,
+            revealedHoles,
+            hit,
+            hitChance,
+            guaranteedFirstPick: firstBetHitGuaranteed,
+        },
+    });
     if (!hit) {
         const lossSettlement = (0, store_1.settleRoundLoss)(round, holeIndex);
         if (!lossSettlement.settled) {
             response.status(409).json(badRequest('This round has already been settled.'));
             return;
         }
+        await (0, store_1.flushLedgerMirror)();
         response.json({
             hit: false,
             walletBalance: lossSettlement.wallet.balance,
@@ -580,6 +668,7 @@ app.post('/api/game/reveal', (request, response) => {
             response.status(409).json(badRequest('This round has already been settled.'));
             return;
         }
+        await (0, store_1.flushLedgerMirror)();
         response.json({
             hit: true,
             walletBalance: settlement.wallet.balance,
@@ -590,13 +679,14 @@ app.post('/api/game/reveal', (request, response) => {
     round.currentRound += 1;
     round.stage = 'awaiting-pick';
     (0, store_1.saveRound)(round);
+    await (0, store_1.flushLedgerMirror)();
     response.json({
         hit: true,
         walletBalance: (0, store_1.getOrCreateWallet)(round.accountId).balance,
         round: getPublicRoundState(round),
     });
 });
-app.post('/api/game/cashout', (request, response) => {
+app.post('/api/game/cashout', async (request, response) => {
     const { accountId: rawAccountId, roundId } = request.body;
     const accountId = getAccountId(rawAccountId);
     if (!accountId) {
@@ -625,6 +715,7 @@ app.post('/api/game/cashout', (request, response) => {
         response.status(409).json(badRequest('This round has already been settled.'));
         return;
     }
+    await (0, store_1.flushLedgerMirror)();
     response.json({
         walletBalance: settlement.wallet.balance,
         round: getPublicRoundState(settlement.round),
@@ -641,6 +732,75 @@ app.get('/api/game/history', (request, response) => {
         rounds: (0, store_1.listHistory)(accountId),
         transactions: (0, store_1.listTransactions)(accountId),
     });
+});
+app.post('/api/admin/session', (request, response) => {
+    const expected = process.env.AUDIT_ADMIN_TOKEN?.trim();
+    if (!expected) {
+        response.status(503).json(badRequest('Audit admin access is not configured.'));
+        return;
+    }
+    const provided = typeof request.body?.token === 'string' ? request.body.token.trim() : '';
+    if (!provided || !safeSecretEquals(expected, provided)) {
+        response.status(401).json(badRequest('Invalid admin token.'));
+        return;
+    }
+    const expiresAt = String(Math.floor(Date.now() / 1000) + ADMIN_SESSION_SECONDS);
+    const signature = adminSessionSignature(expiresAt, expected);
+    const sameSite = isProduction ? 'None' : 'Lax';
+    const secure = isProduction ? '; Secure' : '';
+    response.setHeader('Set-Cookie', `${ADMIN_SESSION_COOKIE}=${expiresAt}.${signature}; Path=/api/admin; HttpOnly; SameSite=${sameSite}; Max-Age=${ADMIN_SESSION_SECONDS}${secure}`);
+    response.json({ authenticated: true, expiresAt: Number(expiresAt) });
+});
+app.get('/api/admin/session', (request, response) => {
+    response.json({ authenticated: isAuthorizedAuditAdmin(request) });
+});
+app.post('/api/admin/logout', (_request, response) => {
+    const sameSite = isProduction ? 'None' : 'Lax';
+    const secure = isProduction ? '; Secure' : '';
+    response.setHeader('Set-Cookie', `${ADMIN_SESSION_COOKIE}=; Path=/api/admin; HttpOnly; SameSite=${sameSite}; Max-Age=0${secure}`);
+    response.json({ authenticated: false });
+});
+app.get('/api/admin/audit', (request, response) => {
+    if (!process.env.AUDIT_ADMIN_TOKEN?.trim()) {
+        response.status(503).json(badRequest('Audit admin access is not configured.'));
+        return;
+    }
+    if (!isAuthorizedAuditAdmin(request)) {
+        response.status(401).json(badRequest('Admin authorization required.'));
+        return;
+    }
+    const lightningAddress = getOptionalLightningAddress(request.query.lightningAddress);
+    if (!lightningAddress) {
+        response.status(400).json(badRequest('A valid Lightning address is required.'));
+        return;
+    }
+    const accounts = (0, store_1.findAccountsByLightningAddress)(lightningAddress);
+    if (accounts.length === 0) {
+        response.status(404).json(badRequest('No wallet matches that Lightning address.'));
+        return;
+    }
+    response.json({
+        matches: accounts.map((match) => ({
+            account: match,
+            audit: (0, store_1.getAccountAudit)(match.accountId),
+        })),
+    });
+});
+app.get('/api/admin/audit/:accountId', (request, response) => {
+    if (!process.env.AUDIT_ADMIN_TOKEN?.trim()) {
+        response.status(503).json(badRequest('Audit admin access is not configured.'));
+        return;
+    }
+    if (!isAuthorizedAuditAdmin(request)) {
+        response.status(401).json(badRequest('Admin authorization required.'));
+        return;
+    }
+    const accountId = getAccountId(request.params.accountId);
+    if (!accountId) {
+        response.status(400).json(badRequest('A valid account ID is required.'));
+        return;
+    }
+    response.json((0, store_1.getAccountAudit)(accountId));
 });
 app.get('/api/game/active-round', (request, response) => {
     const accountId = getAccountId(request.query.accountId ?? request.query.playerId);
@@ -717,45 +877,79 @@ async function handleWithdraw(request, response) {
         balanceAfter: Math.max(0, balanceBefore - withdrawAmount),
         lightningAddress: (0, speed_1.formatLightningAddress)(lightningAddress),
     });
+    (0, store_1.appendAuditEvent)({
+        accountId,
+        eventType: 'withdrawal.requested',
+        source: 'api',
+        referenceId: pendingWithdrawalTransaction.id,
+        details: { amountSats: withdrawAmount, destination: (0, speed_1.formatLightningAddress)(lightningAddress) },
+    });
+    let payout;
     try {
-        const payout = await (0, speed_1.createSpeedInstantSend)({
+        await (0, store_1.flushLedgerMirror)();
+        payout = await (0, speed_1.createSpeedInstantSend)({
             amount: withdrawAmount,
             lightningAddress,
             note: getOptionalString(note) ?? 'Moles withdrawal',
         });
-        (0, store_1.setWalletHold)(accountId, 0);
-        (0, store_1.setPendingWithdrawal)(accountId, null);
-        const completedWallet = (0, store_1.getOrCreateWallet)(accountId);
-        (0, store_1.appendTransaction)({
-            playerId: accountId,
-            accountId,
-            roundId: null,
-            externalId: payout.id,
-            kind: 'withdrawal',
-            direction: 'debit',
-            status: payout.status?.toLowerCase() === 'paid' ? 'completed' : 'confirmed',
-            amount: withdrawAmount,
-            currency: 'SATS',
-            provider: 'speed',
-            note: getOptionalString(note) ?? 'Speed Wallet withdrawal sent',
-            metadata: {
-                withdrawMethod: payout.withdraw_method ?? 'lightning',
-                withdrawRequest: payout.withdraw_request ?? (0, speed_1.formatLightningAddress)(lightningAddress),
-                reason: 'manual_withdraw',
-            },
-            balanceBefore: balanceBefore,
-            balanceAfter: completedWallet.balance,
-            lightningAddress: (0, speed_1.formatLightningAddress)(lightningAddress),
-        });
-        response.status(201).json({
-            wallet: completedWallet,
-            payout,
-        });
     }
     catch (error) {
         (0, store_1.rollbackFailedWithdrawal)(accountId, withdrawAmount, pendingWithdrawalTransaction.id);
+        (0, store_1.appendAuditEvent)({
+            accountId,
+            eventType: 'withdrawal.failed',
+            source: 'speed-api',
+            referenceId: pendingWithdrawalTransaction.id,
+            details: {
+                amountSats: withdrawAmount,
+                errorType: error instanceof Error ? error.name : 'UnknownError',
+                errorMessage: error instanceof Error ? error.message : 'Unknown withdrawal error',
+            },
+        });
+        await (0, store_1.flushLedgerMirror)().catch((syncError) => {
+            console.error('Failed to sync withdrawal rollback to Turso:', syncError);
+        });
         response.status(502).json(badRequest(error instanceof Error ? error.message : 'Unable to create Speed payout.'));
+        return;
     }
+    (0, store_1.appendAuditEvent)({
+        accountId,
+        eventType: 'withdrawal.provider_result',
+        source: 'speed-api',
+        referenceId: payout.id,
+        details: { amountSats: withdrawAmount, providerStatus: payout.status ?? 'accepted' },
+    });
+    (0, store_1.setWalletHold)(accountId, 0);
+    (0, store_1.setPendingWithdrawal)(accountId, null);
+    const completedWallet = (0, store_1.getOrCreateWallet)(accountId);
+    (0, store_1.appendTransaction)({
+        playerId: accountId,
+        accountId,
+        roundId: null,
+        externalId: payout.id,
+        kind: 'withdrawal',
+        direction: 'debit',
+        status: payout.status?.toLowerCase() === 'paid' ? 'completed' : 'confirmed',
+        amount: withdrawAmount,
+        currency: 'SATS',
+        provider: 'speed',
+        note: getOptionalString(note) ?? 'Speed Wallet withdrawal sent',
+        metadata: {
+            withdrawMethod: payout.withdraw_method ?? 'lightning',
+            withdrawRequest: payout.withdraw_request ?? (0, speed_1.formatLightningAddress)(lightningAddress),
+            reason: 'manual_withdraw',
+        },
+        balanceBefore: balanceBefore,
+        balanceAfter: completedWallet.balance,
+        lightningAddress: (0, speed_1.formatLightningAddress)(lightningAddress),
+    });
+    try {
+        await (0, store_1.flushLedgerMirror)();
+    }
+    catch (error) {
+        console.error('Speed accepted withdrawal but Turso sync failed:', error);
+    }
+    response.status(201).json({ wallet: completedWallet, payout });
 }
 app.post('/api/wallet/withdraw', handleWithdraw);
 app.post('/api/payouts', handleWithdraw);
@@ -767,7 +961,7 @@ app.use((error, _request, response, _next) => {
 });
 const ledgerBackupPath = process.env.LEDGER_BACKUP_PATH?.trim()
     ? process.env.LEDGER_BACKUP_PATH.trim()
-    : process.env.RENDER === 'true'
+    : process.env.RENDER === 'true' && process.env.LEDGER_DB_PATH?.startsWith('/var/data/')
         ? '/var/data/backups/ledger-latest.json'
         : null;
 function createLedgerBackup() {
@@ -787,9 +981,28 @@ if (ledgerBackupPath) {
 async function startServer() {
     const mirrorMode = await (0, store_mirror_1.initializeLedgerMirror)();
     console.log(`Ledger mode: ${mirrorMode}`);
-    app.listen(port, () => {
+    const server = app.listen(port, () => {
         console.log(`Moles backend running on http://localhost:${port}`);
     });
+    const shutdown = (signal) => {
+        console.log(`Received ${signal}; flushing ledger before shutdown.`);
+        server.close(() => {
+            void (async () => {
+                try {
+                    await (0, store_1.flushLedgerMirror)();
+                    await (0, store_mirror_1.closeLedgerMirror)();
+                    (0, store_1.closeStore)();
+                    process.exit(0);
+                }
+                catch (error) {
+                    console.error('Unable to flush ledger during shutdown:', error);
+                    process.exit(1);
+                }
+            })();
+        });
+    };
+    process.once('SIGTERM', () => shutdown('SIGTERM'));
+    process.once('SIGINT', () => shutdown('SIGINT'));
 }
 startServer().catch((error) => {
     console.error('Failed to initialize ledger mirror:', error);

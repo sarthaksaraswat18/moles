@@ -20,7 +20,18 @@ type LegacyLedger = {
   rounds?: Record<string, GameRound>
   history?: HistoryEntry[]
   transactions?: TransactionEntry[]
+  auditEvents?: AuditEvent[]
   processedInvoices?: Record<string, { purpose: string; walletId: string | null; amountSats: number; processedAt: string }>
+}
+
+export interface AuditEvent {
+  id: string
+  accountId: string
+  eventType: string
+  source: string
+  referenceId: string | null
+  details: Record<string, unknown>
+  createdAt: string
 }
 
 export type PlaceBetResult =
@@ -38,6 +49,12 @@ export function scheduleLedgerMirrorPush(): void {
   void ledgerMirrorPush().catch((error) => {
     console.warn('Ledger mirror sync failed:', error instanceof Error ? error.message : error)
   })
+}
+
+export async function flushLedgerMirror(): Promise<void> {
+  if (ledgerMirrorPush) {
+    await ledgerMirrorPush()
+  }
 }
 
 const configuredDatabasePath = process.env.LEDGER_DB_PATH?.trim()
@@ -108,6 +125,16 @@ database.exec(`
     amount_sats INTEGER NOT NULL,
     processed_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS audit_events (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    source TEXT NOT NULL,
+    reference_id TEXT,
+    created_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS audit_events_account_created_idx ON audit_events(account_id, created_at DESC);
 `)
 
 function normalizeLightningAddress(lightningAddress?: string | null): string | null {
@@ -203,6 +230,10 @@ function importLegacyLedgerIfNeeded(): void {
       database.prepare(`INSERT OR IGNORE INTO transactions (id, player_id, account_id, external_id, kind, status, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(entry.id, entry.playerId, entry.accountId, entry.externalId, entry.kind, entry.status, entry.createdAt, JSON.stringify(entry))
     }
+    for (const event of ledger.auditEvents ?? []) {
+      database.prepare('INSERT OR IGNORE INTO audit_events (id, account_id, event_type, source, reference_id, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(event.id, event.accountId, event.eventType, event.source, event.referenceId, event.createdAt, JSON.stringify(event))
+    }
     for (const [invoiceId, entry] of Object.entries(ledger.processedInvoices ?? {})) {
       database.prepare(`INSERT OR IGNORE INTO processed_invoices (invoice_id, purpose, wallet_id, amount_sats, processed_at) VALUES (?, ?, ?, ?, ?)`)
         .run(invoiceId, entry.purpose, entry.walletId, entry.amountSats, entry.processedAt)
@@ -228,7 +259,7 @@ export function restoreLedgerSnapshot(json: string): void {
 
   database.exec('BEGIN IMMEDIATE')
   try {
-    database.exec('DELETE FROM processed_invoices; DELETE FROM transactions; DELETE FROM history; DELETE FROM rounds; DELETE FROM wallets;')
+    database.exec('DELETE FROM audit_events; DELETE FROM processed_invoices; DELETE FROM transactions; DELETE FROM history; DELETE FROM rounds; DELETE FROM wallets;')
 
     for (const [accountId, wallet] of Object.entries(ledger.wallets ?? {})) {
       database.prepare(`
@@ -261,6 +292,11 @@ export function restoreLedgerSnapshot(json: string): void {
         .run(entry.id, entry.playerId, entry.accountId, entry.externalId, entry.kind, entry.status, entry.createdAt, JSON.stringify(entry))
     }
 
+    for (const event of ledger.auditEvents ?? []) {
+      database.prepare('INSERT INTO audit_events (id, account_id, event_type, source, reference_id, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(event.id, event.accountId, event.eventType, event.source, event.referenceId, event.createdAt, JSON.stringify(event))
+    }
+
     for (const [invoiceId, entry] of Object.entries(ledger.processedInvoices ?? {})) {
       database.prepare('INSERT INTO processed_invoices (invoice_id, purpose, wallet_id, amount_sats, processed_at) VALUES (?, ?, ?, ?, ?)')
         .run(invoiceId, entry.purpose, entry.walletId, entry.amountSats, entry.processedAt)
@@ -284,6 +320,7 @@ export function exportLedgerSnapshot(destinationPath: string): string {
   const roundRows = database.prepare('SELECT data_json FROM rounds').all() as Array<{ data_json: string }>
   const historyRows = database.prepare('SELECT data_json FROM history').all() as Array<{ data_json: string }>
   const transactionRows = database.prepare('SELECT data_json FROM transactions').all() as Array<{ data_json: string }>
+  const auditEventRows = database.prepare('SELECT data_json FROM audit_events').all() as Array<{ data_json: string }>
   const invoiceRows = database.prepare('SELECT * FROM processed_invoices').all() as Array<{ invoice_id: string; purpose: string; wallet_id: string | null; amount_sats: number; processed_at: string }>
 
   const snapshot: LegacyLedger = {
@@ -294,6 +331,7 @@ export function exportLedgerSnapshot(destinationPath: string): string {
     })),
     history: historyRows.map((row) => parseJson<HistoryEntry>(row.data_json)),
     transactions: transactionRows.map((row) => parseJson<TransactionEntry>(row.data_json)),
+    auditEvents: auditEventRows.map((row) => parseJson<AuditEvent>(row.data_json)),
     processedInvoices: Object.fromEntries(invoiceRows.map((row) => [row.invoice_id, {
       purpose: row.purpose,
       walletId: row.wallet_id,
@@ -335,6 +373,7 @@ export function setWalletHold(accountId: string, holdSats: number): PlayerWallet
   ensureWallet(accountId)
   database.prepare('UPDATE wallets SET hold_sats = ?, updated_at = ? WHERE account_id = ?')
     .run(Math.max(0, Math.floor(Number(holdSats) || 0)), new Date().toISOString(), accountId)
+  scheduleLedgerMirrorPush()
   return ensureWallet(accountId)
 }
 
@@ -342,6 +381,7 @@ export function setPendingWithdrawal(accountId: string, pendingWithdrawal: Pendi
   ensureWallet(accountId)
   database.prepare('UPDATE wallets SET pending_withdrawal_json = ?, updated_at = ? WHERE account_id = ?')
     .run(pendingWithdrawal ? JSON.stringify(pendingWithdrawal) : null, new Date().toISOString(), accountId)
+  scheduleLedgerMirrorPush()
   return ensureWallet(accountId)
 }
 
@@ -377,6 +417,7 @@ export function updateWalletBalance(accountId: string, nextBalance: number): Pla
   ensureWallet(accountId)
   database.prepare('UPDATE wallets SET balance = ?, updated_at = ? WHERE account_id = ?')
     .run(Math.max(0, Math.floor(Number(nextBalance) || 0)), new Date().toISOString(), accountId)
+  scheduleLedgerMirrorPush()
   return ensureWallet(accountId)
 }
 
@@ -420,6 +461,13 @@ export function placeBet(round: GameRound): PlaceBetResult {
       balanceBefore: wallet.balance,
       balanceAfter,
       lightningAddress: wallet.lightningAddress ?? null,
+    })
+    appendAuditEvent({
+      accountId: round.accountId,
+      eventType: 'round.bet_placed',
+      source: 'game',
+      referenceId: round.id,
+      details: { betAmount: round.betAmount, moleCount: round.moleCount, firstBet: round.firstBet === true },
     })
     database.exec('COMMIT')
     scheduleLedgerMirrorPush()
@@ -502,6 +550,13 @@ export function settleRoundLoss(round: GameRound, selectedHole: number): {
       balanceAfter: wallet.balance,
       lightningAddress: wallet.lightningAddress ?? null,
     })
+    appendAuditEvent({
+      accountId: settledRound.accountId,
+      eventType: 'round.lost',
+      source: 'game',
+      referenceId: settledRound.id,
+      details: { betAmount: settledRound.betAmount, moleCount: settledRound.moleCount, selectedHole, hitCount: settledRound.hitCount },
+    })
 
     database.exec('COMMIT')
     scheduleLedgerMirrorPush()
@@ -554,6 +609,19 @@ export function settleRoundPayout(round: GameRound, result: 'cashout' | 'max-win
       balanceAfter,
       lightningAddress: wallet.lightningAddress,
     })
+    appendAuditEvent({
+      accountId: settledRound.accountId,
+      eventType: result === 'cashout' ? 'round.cashed_out' : 'round.max_win',
+      source: 'game',
+      referenceId: settledRound.id,
+      details: {
+        betAmount: settledRound.betAmount,
+        moleCount: settledRound.moleCount,
+        hitCount: settledRound.hitCount,
+        multiplier: settledRound.multiplier,
+        payout: settledRound.payout,
+      },
+    })
 
     database.exec('COMMIT')
     scheduleLedgerMirrorPush()
@@ -571,6 +639,7 @@ export function saveRound(round: GameRound): GameRound {
     VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET player_id = excluded.player_id, account_id = excluded.account_id, stage = excluded.stage, updated_at = excluded.updated_at, data_json = excluded.data_json
   `).run(round.id, round.playerId, round.accountId, round.stage, round.createdAt, round.updatedAt, JSON.stringify(round))
+  scheduleLedgerMirrorPush()
   return round
 }
 
@@ -594,10 +663,61 @@ export function listTransactions(accountId?: string): TransactionEntry[] {
   return (rows as Array<{ data_json: string }>).map((row) => parseJson<TransactionEntry>(row.data_json))
 }
 
+export function appendAuditEvent(params: Omit<AuditEvent, 'id' | 'createdAt'>): AuditEvent {
+  const event: AuditEvent = {
+    id: randomUUID(),
+    createdAt: new Date().toISOString(),
+    ...params,
+  }
+  database.prepare('INSERT INTO audit_events (id, account_id, event_type, source, reference_id, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(event.id, event.accountId, event.eventType, event.source, event.referenceId, event.createdAt, JSON.stringify(event))
+  scheduleLedgerMirrorPush()
+  return event
+}
+
+export function getAccountAudit(accountId: string) {
+  const wallet = getOrCreateWallet(accountId)
+  const roundRows = database.prepare('SELECT data_json FROM rounds WHERE account_id = ? ORDER BY created_at DESC').all(accountId) as Array<{ data_json: string }>
+  const invoiceRows = database.prepare('SELECT invoice_id, purpose, wallet_id, amount_sats, processed_at FROM processed_invoices WHERE wallet_id = ? ORDER BY processed_at DESC').all(accountId) as Array<Record<string, unknown>>
+  const auditRows = database.prepare('SELECT data_json FROM audit_events WHERE account_id = ? ORDER BY created_at DESC').all(accountId) as Array<{ data_json: string }>
+
+  return {
+    wallet,
+    rounds: roundRows.map((row) => parseJson<GameRound>(row.data_json)),
+    history: listHistory(accountId),
+    transactions: listTransactions(accountId),
+    processedInvoices: invoiceRows,
+    auditEvents: auditRows.map((row) => parseJson<AuditEvent>(row.data_json)),
+  }
+}
+
+export function findAccountsByLightningAddress(lightningAddress: string): Array<{
+  accountId: string
+  balance: number
+  updatedAt: string
+}> {
+  const normalized = normalizeLightningAddress(lightningAddress)
+  if (!normalized) return []
+
+  const rows = database.prepare(`
+    SELECT account_id, balance, updated_at
+    FROM wallets
+    WHERE lower(lightning_address) = ?
+    ORDER BY updated_at DESC
+  `).all(normalized) as Array<{ account_id: string; balance: number; updated_at: string }>
+
+  return rows.map((row) => ({
+    accountId: row.account_id,
+    balance: Number(row.balance) || 0,
+    updatedAt: row.updated_at,
+  }))
+}
+
 export function appendTransaction(entry: Omit<TransactionEntry, 'id' | 'createdAt'>): TransactionEntry {
   const transaction: TransactionEntry = { id: createTransactionId(), createdAt: new Date().toISOString(), ...entry }
   database.prepare(`INSERT INTO transactions (id, player_id, account_id, external_id, kind, status, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(transaction.id, transaction.playerId, transaction.accountId, transaction.externalId, transaction.kind, transaction.status, transaction.createdAt, JSON.stringify(transaction))
+  scheduleLedgerMirrorPush()
   return transaction
 }
 
@@ -607,6 +727,7 @@ export function updateTransactionStatus(externalId: string, kind: TransactionKin
   const transaction = parseJson<TransactionEntry>(row.data_json)
   transaction.status = status
   database.prepare('UPDATE transactions SET status = ?, data_json = ? WHERE id = ?').run(status, JSON.stringify(transaction), row.id)
+  scheduleLedgerMirrorPush()
   return transaction
 }
 
@@ -637,5 +758,6 @@ export function appendHistory(round: GameRound, result: RoundHistoryResult, mult
   }
   database.prepare('INSERT INTO history (id, player_id, account_id, created_at, data_json) VALUES (?, ?, ?, ?, ?)')
     .run(entry.id, entry.playerId, entry.accountId, entry.createdAt, JSON.stringify(entry))
+  scheduleLedgerMirrorPush()
   return entry
 }

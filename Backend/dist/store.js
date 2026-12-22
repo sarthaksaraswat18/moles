@@ -2,6 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.setLedgerMirrorPush = setLedgerMirrorPush;
 exports.scheduleLedgerMirrorPush = scheduleLedgerMirrorPush;
+exports.flushLedgerMirror = flushLedgerMirror;
 exports.restoreLedgerSnapshot = restoreLedgerSnapshot;
 exports.getOrCreateWallet = getOrCreateWallet;
 exports.exportLedgerSnapshot = exportLedgerSnapshot;
@@ -23,6 +24,9 @@ exports.createTransactionId = createTransactionId;
 exports.getRound = getRound;
 exports.getLatestActiveRound = getLatestActiveRound;
 exports.listTransactions = listTransactions;
+exports.appendAuditEvent = appendAuditEvent;
+exports.getAccountAudit = getAccountAudit;
+exports.findAccountsByLightningAddress = findAccountsByLightningAddress;
 exports.appendTransaction = appendTransaction;
 exports.updateTransactionStatus = updateTransactionStatus;
 exports.listHistory = listHistory;
@@ -41,6 +45,11 @@ function scheduleLedgerMirrorPush() {
     void ledgerMirrorPush().catch((error) => {
         console.warn('Ledger mirror sync failed:', error instanceof Error ? error.message : error);
     });
+}
+async function flushLedgerMirror() {
+    if (ledgerMirrorPush) {
+        await ledgerMirrorPush();
+    }
 }
 const configuredDatabasePath = process.env.LEDGER_DB_PATH?.trim();
 const isRender = process.env.RENDER === 'true';
@@ -107,6 +116,16 @@ database.exec(`
     amount_sats INTEGER NOT NULL,
     processed_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS audit_events (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    source TEXT NOT NULL,
+    reference_id TEXT,
+    created_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS audit_events_account_created_idx ON audit_events(account_id, created_at DESC);
 `);
 function normalizeLightningAddress(lightningAddress) {
     const value = String(lightningAddress ?? '').trim().toLowerCase();
@@ -187,6 +206,10 @@ function importLegacyLedgerIfNeeded() {
             database.prepare(`INSERT OR IGNORE INTO transactions (id, player_id, account_id, external_id, kind, status, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
                 .run(entry.id, entry.playerId, entry.accountId, entry.externalId, entry.kind, entry.status, entry.createdAt, JSON.stringify(entry));
         }
+        for (const event of ledger.auditEvents ?? []) {
+            database.prepare('INSERT OR IGNORE INTO audit_events (id, account_id, event_type, source, reference_id, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+                .run(event.id, event.accountId, event.eventType, event.source, event.referenceId, event.createdAt, JSON.stringify(event));
+        }
         for (const [invoiceId, entry] of Object.entries(ledger.processedInvoices ?? {})) {
             database.prepare(`INSERT OR IGNORE INTO processed_invoices (invoice_id, purpose, wallet_id, amount_sats, processed_at) VALUES (?, ?, ?, ?, ?)`)
                 .run(invoiceId, entry.purpose, entry.walletId, entry.amountSats, entry.processedAt);
@@ -211,7 +234,7 @@ function restoreLedgerSnapshot(json) {
     }
     database.exec('BEGIN IMMEDIATE');
     try {
-        database.exec('DELETE FROM processed_invoices; DELETE FROM transactions; DELETE FROM history; DELETE FROM rounds; DELETE FROM wallets;');
+        database.exec('DELETE FROM audit_events; DELETE FROM processed_invoices; DELETE FROM transactions; DELETE FROM history; DELETE FROM rounds; DELETE FROM wallets;');
         for (const [accountId, wallet] of Object.entries(ledger.wallets ?? {})) {
             database.prepare(`
         INSERT INTO wallets (account_id, lightning_address, balance, hold_sats, pending_withdrawal_json, last_known_speed_balance_sats, created_at, updated_at)
@@ -229,6 +252,10 @@ function restoreLedgerSnapshot(json) {
         for (const entry of ledger.transactions ?? []) {
             database.prepare('INSERT INTO transactions (id, player_id, account_id, external_id, kind, status, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
                 .run(entry.id, entry.playerId, entry.accountId, entry.externalId, entry.kind, entry.status, entry.createdAt, JSON.stringify(entry));
+        }
+        for (const event of ledger.auditEvents ?? []) {
+            database.prepare('INSERT INTO audit_events (id, account_id, event_type, source, reference_id, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+                .run(event.id, event.accountId, event.eventType, event.source, event.referenceId, event.createdAt, JSON.stringify(event));
         }
         for (const [invoiceId, entry] of Object.entries(ledger.processedInvoices ?? {})) {
             database.prepare('INSERT INTO processed_invoices (invoice_id, purpose, wallet_id, amount_sats, processed_at) VALUES (?, ?, ?, ?, ?)')
@@ -250,6 +277,7 @@ function exportLedgerSnapshot(destinationPath) {
     const roundRows = database.prepare('SELECT data_json FROM rounds').all();
     const historyRows = database.prepare('SELECT data_json FROM history').all();
     const transactionRows = database.prepare('SELECT data_json FROM transactions').all();
+    const auditEventRows = database.prepare('SELECT data_json FROM audit_events').all();
     const invoiceRows = database.prepare('SELECT * FROM processed_invoices').all();
     const snapshot = {
         wallets: Object.fromEntries(walletRows.map((row) => [String(row.account_id), toWallet(row)])),
@@ -259,6 +287,7 @@ function exportLedgerSnapshot(destinationPath) {
         })),
         history: historyRows.map((row) => parseJson(row.data_json)),
         transactions: transactionRows.map((row) => parseJson(row.data_json)),
+        auditEvents: auditEventRows.map((row) => parseJson(row.data_json)),
         processedInvoices: Object.fromEntries(invoiceRows.map((row) => [row.invoice_id, {
                 purpose: row.purpose,
                 walletId: row.wallet_id,
@@ -296,12 +325,14 @@ function setWalletHold(accountId, holdSats) {
     ensureWallet(accountId);
     database.prepare('UPDATE wallets SET hold_sats = ?, updated_at = ? WHERE account_id = ?')
         .run(Math.max(0, Math.floor(Number(holdSats) || 0)), new Date().toISOString(), accountId);
+    scheduleLedgerMirrorPush();
     return ensureWallet(accountId);
 }
 function setPendingWithdrawal(accountId, pendingWithdrawal) {
     ensureWallet(accountId);
     database.prepare('UPDATE wallets SET pending_withdrawal_json = ?, updated_at = ? WHERE account_id = ?')
         .run(pendingWithdrawal ? JSON.stringify(pendingWithdrawal) : null, new Date().toISOString(), accountId);
+    scheduleLedgerMirrorPush();
     return ensureWallet(accountId);
 }
 function hasProcessedInvoice(invoiceId) {
@@ -335,6 +366,7 @@ function updateWalletBalance(accountId, nextBalance) {
     ensureWallet(accountId);
     database.prepare('UPDATE wallets SET balance = ?, updated_at = ? WHERE account_id = ?')
         .run(Math.max(0, Math.floor(Number(nextBalance) || 0)), new Date().toISOString(), accountId);
+    scheduleLedgerMirrorPush();
     return ensureWallet(accountId);
 }
 function placeBet(round) {
@@ -374,6 +406,13 @@ function placeBet(round) {
             balanceBefore: wallet.balance,
             balanceAfter,
             lightningAddress: wallet.lightningAddress ?? null,
+        });
+        appendAuditEvent({
+            accountId: round.accountId,
+            eventType: 'round.bet_placed',
+            source: 'game',
+            referenceId: round.id,
+            details: { betAmount: round.betAmount, moleCount: round.moleCount, firstBet: round.firstBet === true },
         });
         database.exec('COMMIT');
         scheduleLedgerMirrorPush();
@@ -447,6 +486,13 @@ function settleRoundLoss(round, selectedHole) {
             balanceAfter: wallet.balance,
             lightningAddress: wallet.lightningAddress ?? null,
         });
+        appendAuditEvent({
+            accountId: settledRound.accountId,
+            eventType: 'round.lost',
+            source: 'game',
+            referenceId: settledRound.id,
+            details: { betAmount: settledRound.betAmount, moleCount: settledRound.moleCount, selectedHole, hitCount: settledRound.hitCount },
+        });
         database.exec('COMMIT');
         scheduleLedgerMirrorPush();
         return { settled: true, round: settledRound, wallet: ensureWallet(round.accountId) };
@@ -492,6 +538,19 @@ function settleRoundPayout(round, result) {
             balanceAfter,
             lightningAddress: wallet.lightningAddress,
         });
+        appendAuditEvent({
+            accountId: settledRound.accountId,
+            eventType: result === 'cashout' ? 'round.cashed_out' : 'round.max_win',
+            source: 'game',
+            referenceId: settledRound.id,
+            details: {
+                betAmount: settledRound.betAmount,
+                moleCount: settledRound.moleCount,
+                hitCount: settledRound.hitCount,
+                multiplier: settledRound.multiplier,
+                payout: settledRound.payout,
+            },
+        });
         database.exec('COMMIT');
         scheduleLedgerMirrorPush();
         return { settled: true, round: settledRound, wallet: ensureWallet(round.accountId) };
@@ -508,6 +567,7 @@ function saveRound(round) {
     VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET player_id = excluded.player_id, account_id = excluded.account_id, stage = excluded.stage, updated_at = excluded.updated_at, data_json = excluded.data_json
   `).run(round.id, round.playerId, round.accountId, round.stage, round.createdAt, round.updatedAt, JSON.stringify(round));
+    scheduleLedgerMirrorPush();
     return round;
 }
 function createRoundId() { return (0, crypto_1.randomUUID)(); }
@@ -526,10 +586,52 @@ function listTransactions(accountId) {
         : database.prepare('SELECT data_json FROM transactions ORDER BY created_at DESC').all();
     return rows.map((row) => parseJson(row.data_json));
 }
+function appendAuditEvent(params) {
+    const event = {
+        id: (0, crypto_1.randomUUID)(),
+        createdAt: new Date().toISOString(),
+        ...params,
+    };
+    database.prepare('INSERT INTO audit_events (id, account_id, event_type, source, reference_id, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(event.id, event.accountId, event.eventType, event.source, event.referenceId, event.createdAt, JSON.stringify(event));
+    scheduleLedgerMirrorPush();
+    return event;
+}
+function getAccountAudit(accountId) {
+    const wallet = getOrCreateWallet(accountId);
+    const roundRows = database.prepare('SELECT data_json FROM rounds WHERE account_id = ? ORDER BY created_at DESC').all(accountId);
+    const invoiceRows = database.prepare('SELECT invoice_id, purpose, wallet_id, amount_sats, processed_at FROM processed_invoices WHERE wallet_id = ? ORDER BY processed_at DESC').all(accountId);
+    const auditRows = database.prepare('SELECT data_json FROM audit_events WHERE account_id = ? ORDER BY created_at DESC').all(accountId);
+    return {
+        wallet,
+        rounds: roundRows.map((row) => parseJson(row.data_json)),
+        history: listHistory(accountId),
+        transactions: listTransactions(accountId),
+        processedInvoices: invoiceRows,
+        auditEvents: auditRows.map((row) => parseJson(row.data_json)),
+    };
+}
+function findAccountsByLightningAddress(lightningAddress) {
+    const normalized = normalizeLightningAddress(lightningAddress);
+    if (!normalized)
+        return [];
+    const rows = database.prepare(`
+    SELECT account_id, balance, updated_at
+    FROM wallets
+    WHERE lower(lightning_address) = ?
+    ORDER BY updated_at DESC
+  `).all(normalized);
+    return rows.map((row) => ({
+        accountId: row.account_id,
+        balance: Number(row.balance) || 0,
+        updatedAt: row.updated_at,
+    }));
+}
 function appendTransaction(entry) {
     const transaction = { id: createTransactionId(), createdAt: new Date().toISOString(), ...entry };
     database.prepare(`INSERT INTO transactions (id, player_id, account_id, external_id, kind, status, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(transaction.id, transaction.playerId, transaction.accountId, transaction.externalId, transaction.kind, transaction.status, transaction.createdAt, JSON.stringify(transaction));
+    scheduleLedgerMirrorPush();
     return transaction;
 }
 function updateTransactionStatus(externalId, kind, status) {
@@ -539,6 +641,7 @@ function updateTransactionStatus(externalId, kind, status) {
     const transaction = parseJson(row.data_json);
     transaction.status = status;
     database.prepare('UPDATE transactions SET status = ?, data_json = ? WHERE id = ?').run(status, JSON.stringify(transaction), row.id);
+    scheduleLedgerMirrorPush();
     return transaction;
 }
 function listHistory(accountId) {
@@ -567,5 +670,6 @@ function appendHistory(round, result, multiplier, payout, balanceBefore, balance
     };
     database.prepare('INSERT INTO history (id, player_id, account_id, created_at, data_json) VALUES (?, ?, ?, ?, ?)')
         .run(entry.id, entry.playerId, entry.accountId, entry.createdAt, JSON.stringify(entry));
+    scheduleLedgerMirrorPush();
     return entry;
 }
